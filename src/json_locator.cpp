@@ -132,6 +132,9 @@ bool ParseQuotedString(const wchar_t *&p, const wchar_t *end,
         outDecoded.push_back(L'\n');
         break;
       case L'r':
+        outDecoded.push_back(L'\r');
+        break;
+      case L'\r':
         if (p < end && *p == L'\n')
           ++p; // CRLF line continuation
         break;

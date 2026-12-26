@@ -24,18 +24,18 @@ LANGUAGE LANG_ENGLISH, SUBLANG_ENGLISH_US
 // TEXTINCLUDE
 //
 
-1 TEXTINCLUDE 
+1 TEXTINCLUDE
 BEGIN
     "resource.h\0"
 END
 
-2 TEXTINCLUDE 
+2 TEXTINCLUDE
 BEGIN
     "#include ""winres.h""\r\n"
     "\0"
 END
 
-3 TEXTINCLUDE 
+3 TEXTINCLUDE
 BEGIN
     "\r\n"
     "\0"
@@ -46,23 +46,75 @@ END
 
 /////////////////////////////////////////////////////////////////////////////
 //
-// Bitmap
+// Toolbar Bitmaps (16x16 & 24x24 x Default/Hot/BW)
 //
 
-IDB_ICON_TRUE_SMALL     BITMAP                  "icons\\menu.bmp"
-IDB_MENU_FORMAT         BITMAP                  "icons\\format.bmp"
-IDB_MENU_SORT           BITMAP                  "icons\\sort.bmp"
-IDB_MENU_MINIFY         BITMAP                  "icons\\min.bmp"
-IDB_MENU_TREE           BITMAP                  "icons\\view.bmp"
-IDB_MENU_OPTIONS        BITMAP                  "icons\\setting.bmp"
-IDB_MENU_HTML           BITMAP                  "icons\\html.bmp"
-IDB_MENU_HASH           BITMAP                  "icons\\hash.bmp"
-IDB_MENU_TIME           BITMAP                  "icons\\time.bmp"
-IDB_MENU_B64            BITMAP                  "icons\\b64.bmp"
-IDB_MENU_URL            BITMAP                  "icons\\url.bmp"
-IDB_MENU_HEX            BITMAP                  "icons\\hex.bmp"
-IDB_MENU_QP             BITMAP                  "icons\\qp.bmp"
-IDB_MENU_SAML           BITMAP                  "icons\\saml.bmp"
+IDB_TOOLBAR_16_DEFAULT  BITMAP                  "icons\\toolbar_16_default.bmp"
+IDB_TOOLBAR_16_HOT      BITMAP                  "icons\\toolbar_16_hot.bmp"
+IDB_TOOLBAR_16_BW       BITMAP                  "icons\\toolbar_16_bw.bmp"
+IDB_TOOLBAR_24_DEFAULT  BITMAP                  "icons\\toolbar_24_default.bmp"
+IDB_TOOLBAR_24_HOT      BITMAP                  "icons\\toolbar_24_hot.bmp"
+IDB_TOOLBAR_24_BW       BITMAP                  "icons\\toolbar_24_bw.bmp"
+
+
+/////////////////////////////////////////////////////////////////////////////
+//
+// Menu Icons (16/24/32px multi-frame ICO — Light theme)
+//
+
+IDI_MENU_FORMAT_LIGHT       ICON                "icons\\light\\format.ico"
+IDI_MENU_SORT_LIGHT         ICON                "icons\\light\\sort.ico"
+IDI_MENU_MIN_LIGHT          ICON                "icons\\light\\min.ico"
+IDI_MENU_TREE_LIGHT         ICON                "icons\\light\\tree.ico"
+IDI_MENU_TIME_LIGHT         ICON                "icons\\light\\time.ico"
+IDI_MENU_HASH_LIGHT         ICON                "icons\\light\\hash.ico"
+IDI_MENU_HASH_MD5_LIGHT     ICON                "icons\\light\\hash_md5.ico"
+IDI_MENU_HASH_SHA1_LIGHT    ICON                "icons\\light\\hash_sha1.ico"
+IDI_MENU_HASH_SHA256_LIGHT  ICON                "icons\\light\\hash_sha256.ico"
+IDI_MENU_HASH_SHA512_LIGHT  ICON                "icons\\light\\hash_sha512.ico"
+IDI_MENU_MIME_LIGHT         ICON                "icons\\light\\mime.ico"
+IDI_MENU_B64_ENC_LIGHT      ICON                "icons\\light\\b64_enc.ico"
+IDI_MENU_B64_DEC_LIGHT      ICON                "icons\\light\\b64_dec.ico"
+IDI_MENU_URL_ENC_LIGHT      ICON                "icons\\light\\url_enc.ico"
+IDI_MENU_URL_DEC_LIGHT      ICON                "icons\\light\\url_dec.ico"
+IDI_MENU_HEX_ENC_LIGHT      ICON                "icons\\light\\hex_enc.ico"
+IDI_MENU_HEX_DEC_LIGHT      ICON                "icons\\light\\hex_dec.ico"
+IDI_MENU_HTML_ENC_LIGHT     ICON                "icons\\light\\html_enc.ico"
+IDI_MENU_HTML_DEC_LIGHT     ICON                "icons\\light\\html_dec.ico"
+IDI_MENU_QP_ENC_LIGHT       ICON                "icons\\light\\qp_enc.ico"
+IDI_MENU_QP_DEC_LIGHT       ICON                "icons\\light\\qp_dec.ico"
+IDI_MENU_SAML_DEC_LIGHT     ICON                "icons\\light\\saml_dec.ico"
+IDI_MENU_OPTIONS_LIGHT      ICON                "icons\\light\\options.ico"
+
+
+/////////////////////////////////////////////////////////////////////////////
+//
+// Menu Icons (16/24/32px multi-frame ICO — Very Dark theme)
+//
+
+IDI_MENU_FORMAT_DARK        ICON                "icons\\dark\\format.ico"
+IDI_MENU_SORT_DARK          ICON                "icons\\dark\\sort.ico"
+IDI_MENU_MIN_DARK           ICON                "icons\\dark\\min.ico"
+IDI_MENU_TREE_DARK          ICON                "icons\\dark\\tree.ico"
+IDI_MENU_TIME_DARK          ICON                "icons\\dark\\time.ico"
+IDI_MENU_HASH_DARK          ICON                "icons\\dark\\hash.ico"
+IDI_MENU_HASH_MD5_DARK      ICON                "icons\\dark\\hash_md5.ico"
+IDI_MENU_HASH_SHA1_DARK     ICON                "icons\\dark\\hash_sha1.ico"
+IDI_MENU_HASH_SHA256_DARK   ICON                "icons\\dark\\hash_sha256.ico"
+IDI_MENU_HASH_SHA512_DARK   ICON                "icons\\dark\\hash_sha512.ico"
+IDI_MENU_MIME_DARK          ICON                "icons\\dark\\mime.ico"
+IDI_MENU_B64_ENC_DARK       ICON                "icons\\dark\\b64_enc.ico"
+IDI_MENU_B64_DEC_DARK       ICON                "icons\\dark\\b64_dec.ico"
+IDI_MENU_URL_ENC_DARK       ICON                "icons\\dark\\url_enc.ico"
+IDI_MENU_URL_DEC_DARK       ICON                "icons\\dark\\url_dec.ico"
+IDI_MENU_HEX_ENC_DARK       ICON                "icons\\dark\\hex_enc.ico"
+IDI_MENU_HEX_DEC_DARK       ICON                "icons\\dark\\hex_dec.ico"
+IDI_MENU_HTML_ENC_DARK      ICON                "icons\\dark\\html_enc.ico"
+IDI_MENU_HTML_DEC_DARK      ICON                "icons\\dark\\html_dec.ico"
+IDI_MENU_QP_ENC_DARK        ICON                "icons\\dark\\qp_enc.ico"
+IDI_MENU_QP_DEC_DARK        ICON                "icons\\dark\\qp_dec.ico"
+IDI_MENU_SAML_DEC_DARK      ICON                "icons\\dark\\saml_dec.ico"
+IDI_MENU_OPTIONS_DARK       ICON                "icons\\dark\\options.ico"
 
 
 /////////////////////////////////////////////////////////////////////////////
@@ -75,29 +127,29 @@ BEGIN
     IDS_NAME                "JSTool (JSON)"
 END
 
-IDD_OPTIONS DIALOGEX 0, 0, 260, 158
-STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
-CAPTION "Options"
-FONT 8, "MS Shell Dlg", 400, 0, 0x1
+IDD_OPTIONS DIALOGEX 0, 0, 268, 158
+STYLE DS_SHELLFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "JSTool Options"
+FONT 8, "MS Shell Dlg 2", 400, 0, 0x1
 BEGIN
-    GROUPBOX        "Basic",IDC_STATIC,7,7,246,45
+    GROUPBOX        "Basic",IDC_STATIC,7,7,254,45
     LTEXT           "End of line:",IDC_STATIC,14,18,60,8
     CONTROL         "Auto detect",IDC_RDO_EOL_AUTO,"Button",BS_AUTORADIOBUTTON | WS_GROUP,14,33,60,10
     CONTROL         "Windows (CRLF \\r\\n)",IDC_RDO_EOL_WIN,"Button",BS_AUTORADIOBUTTON,80,33,90,10
-    CONTROL         "Unix (LF \\n)",IDC_RDO_EOL_UNIX,"Button",BS_AUTORADIOBUTTON,175,33,60,10
-    
-    GROUPBOX        "Min",IDC_STATIC,7,57,246,26
-    CONTROL         "Keep comments (/*...*/) at the top of codes.",IDC_CHK_MIN_KEEP_COMMENTS,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,14,68,200,10
-    
-    GROUPBOX        "Format",IDC_STATIC,7,88,246,45
+    CONTROL         "Unix (LF \\n)",IDC_RDO_EOL_UNIX,"Button",BS_AUTORADIOBUTTON,178,33,68,10
+
+    GROUPBOX        "Minify",IDC_STATIC,7,57,254,26
+    CONTROL         "Keep top comments (// and /*...*/) when minifying.",IDC_CHK_MIN_KEEP_COMMENTS,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,14,68,230,10
+
+    GROUPBOX        "Format",IDC_STATIC,7,88,254,45
     LTEXT           "Indent:",IDC_STATIC,14,104,30,8
     CONTROL         "Use",IDC_CHK_FORMAT_USE_SPACES,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,44,103,28,10
-    EDITTEXT        IDC_EDT_FORMAT_SPACES,74,101,20,13,ES_AUTOHSCROLL | ES_NUMBER
-    LTEXT           "spaces instead of tab (\\t).",IDC_STATIC,100,104,100,8
-    CONTROL         "Keep indent in empty line. (NOT recommended)",IDC_CHK_FORMAT_KEEP_INDENT,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,44,118,200,10
-    
-    DEFPUSHBUTTON   "OK",IDOK,148,138,50,14
-    PUSHBUTTON      "Cancel",IDCANCEL,202,138,50,14
+    EDITTEXT        IDC_EDT_FORMAT_SPACES,74,101,24,13,ES_AUTOHSCROLL | ES_NUMBER
+    LTEXT           "spaces (1-16) instead of tab (\\t).",IDC_STATIC,103,104,130,8
+    CONTROL         "Keep indent in empty line (NOT recommended).",IDC_CHK_FORMAT_KEEP_INDENT,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,44,118,200,10
+
+    DEFPUSHBUTTON   "OK",IDOK,156,138,50,14
+    PUSHBUTTON      "Cancel",IDCANCEL,210,138,50,14
 END
 
 

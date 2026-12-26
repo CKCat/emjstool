@@ -104,3 +104,19 @@ TEST(JsonLocatorTest, MissingPathReturnsNotFound) {
   EXPECT_FALSE(LocateJsonPointer(doc, "/missing").found);
   EXPECT_FALSE(LocateJsonPointer(doc, "/a/9").found);
 }
+
+TEST(JsonLocatorTest, EscapedCarriageReturnKey) {
+  std::wstring doc = LR"({"a\rb": 1})";
+  SourceSpan s = LocateJsonPointer(doc, "/a\rb");
+  ASSERT_TRUE(s.found);
+  EXPECT_EQ(doc.substr(s.startOffset, s.endOffset - s.startOffset),
+            LR"("a\rb")");
+}
+
+TEST(JsonLocatorTest, Json5CrLfLineContinuationKey) {
+  std::wstring doc = L"{'hello \\\r\nworld': 1}";
+  SourceSpan s = LocateJsonPointer(doc, "/hello world");
+  ASSERT_TRUE(s.found);
+  EXPECT_EQ(doc.substr(s.startOffset, s.endOffset - s.startOffset),
+            L"'hello \\\r\nworld'");
+}

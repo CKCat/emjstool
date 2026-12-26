@@ -1,6 +1,5 @@
 #include "jsonl_utils.h"
 #include "json_utils.h"
-#include "resource.h"
 #include <cctype>
 
 namespace {
@@ -70,12 +69,8 @@ bool TryParseJsonLines(const std::string &input,
   return true;
 }
 
-bool ProcessJsonLines(const std::string &input, int commandId,
+bool ProcessJsonLines(const std::string &input, JsonLineMode mode,
                       std::string &resultUtf8) {
-  if (commandId != IDM_JSON_SORT && commandId != IDM_JSON_FORMAT &&
-      commandId != IDM_JSON_MINIFY) {
-    return false;
-  }
   if (input.empty())
     return false;
 
@@ -102,7 +97,7 @@ bool ProcessJsonLines(const std::string &input, int commandId,
         result.push_back('\n');
     } else {
       std::string dumped;
-      if (commandId == IDM_JSON_SORT) {
+      if (mode == JsonLineMode::kSort) {
         nlohmann::json parsed =
             nlohmann::json::parse(first, last, nullptr, false, true);
         if (parsed.is_discarded()) {

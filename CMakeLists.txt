@@ -27,6 +27,7 @@ add_library(jstool SHARED
     src/json_locator.h
     src/hash_utils.cpp
     src/hash_utils.h
+    src/icon_utils.h
     src/time_utils.cpp
     src/time_utils.h
     src/tinflate.c
@@ -92,7 +93,7 @@ add_test(NAME HTMLToolsTest COMMAND htmltools_test)
 add_test(NAME JSONRobustnessTest COMMAND json_robustness_test)
 
 add_executable(jsonl_robustness_test tests/jsonl_robustness_test.cpp src/jsonl_utils.cpp src/json_utils.cpp)
-target_include_directories(jsonl_robustness_test PRIVATE src src/nlohmann src/res)
+target_include_directories(jsonl_robustness_test PRIVATE src src/nlohmann)
 target_link_libraries(jsonl_robustness_test GTest::gtest_main)
 add_test(NAME JSONLRobustnessTest COMMAND jsonl_robustness_test)
 
@@ -100,6 +101,12 @@ add_executable(json_locator_test tests/json_locator_test.cpp src/json_locator.cp
 target_include_directories(json_locator_test PRIVATE src)
 target_link_libraries(json_locator_test GTest::gtest_main)
 add_test(NAME JSONLocatorTest COMMAND json_locator_test)
+
+add_executable(icon_metrics_test tests/icon_metrics_test.cpp)
+target_include_directories(icon_metrics_test PRIVATE src)
+target_link_libraries(icon_metrics_test GTest::gtest_main)
+add_test(NAME IconMetricsTest COMMAND icon_metrics_test)
+
 add_test(NAME HashToolsTest COMMAND hashtools_test)
 add_test(NAME TimeToolsTest COMMAND timetools_test)
 

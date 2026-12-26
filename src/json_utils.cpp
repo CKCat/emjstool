@@ -54,8 +54,14 @@ size_t SkipWsAndComments(const std::string &input, size_t pos) {
 std::string ConvertJson5ToJson(const std::string &input) {
   std::string out;
   out.reserve(input.size() + input.size() / 5);
-  enum State { NORMAL, DOUBLE_STR, SINGLE_STR, LINE_COMM, BLOCK_COMM };
-  State state = NORMAL;
+  enum class State {
+    kNormal,
+    kDoubleString,
+    kSingleString,
+    kLineComment,
+    kBlockComment,
+  };
+  State state = State::kNormal;
   bool canStartNumber = true;
 
   for (size_t i = 0; i < input.size(); ++i) {
@@ -63,27 +69,27 @@ std::string ConvertJson5ToJson(const std::string &input) {
     const unsigned char uc = static_cast<unsigned char>(c);
 
     switch (state) {
-    case NORMAL:
+    case State::kNormal:
       if (c == '/' && i + 1 < input.size()) {
         if (input[i + 1] == '/') {
-          state = LINE_COMM;
+          state = State::kLineComment;
           ++i;
           continue;
         }
         if (input[i + 1] == '*') {
-          state = BLOCK_COMM;
+          state = State::kBlockComment;
           ++i;
           continue;
         }
       }
       if (c == '"') {
-        state = DOUBLE_STR;
+        state = State::kDoubleString;
         out.push_back(c);
         canStartNumber = false;
         continue;
       }
       if (c == '\'') {
-        state = SINGLE_STR;
+        state = State::kSingleString;
         out.push_back('"');
         canStartNumber = false;
         continue;
@@ -186,7 +192,7 @@ std::string ConvertJson5ToJson(const std::string &input) {
       }
       break;
 
-    case DOUBLE_STR:
+    case State::kDoubleString:
       if (c == '\\') {
         if (i + 1 < input.size() && input[i + 1] == '\n') {
           ++i; // JSON5 line continuation
@@ -199,14 +205,14 @@ std::string ConvertJson5ToJson(const std::string &input) {
             out.push_back(input[++i]);
         }
       } else if (c == '"') {
-        state = NORMAL;
+        state = State::kNormal;
         out.push_back(c);
       } else {
         out.push_back(c);
       }
       break;
 
-    case SINGLE_STR:
+    case State::kSingleString:
       if (c == '\\') {
         if (i + 1 < input.size() && input[i + 1] == '\n') {
           ++i; // JSON5 line continuation
@@ -227,7 +233,7 @@ std::string ConvertJson5ToJson(const std::string &input) {
           out.push_back('\\');
         }
       } else if (c == '\'') {
-        state = NORMAL;
+        state = State::kNormal;
         out.push_back('"');
       } else if (c == '"') {
         out += "\\\"";
@@ -236,16 +242,16 @@ std::string ConvertJson5ToJson(const std::string &input) {
       }
       break;
 
-    case LINE_COMM:
+    case State::kLineComment:
       if (c == '\n') {
-        state = NORMAL;
+        state = State::kNormal;
         out.push_back('\n');
       }
       break;
 
-    case BLOCK_COMM:
+    case State::kBlockComment:
       if (c == '*' && i + 1 < input.size() && input[i + 1] == '/') {
-        state = NORMAL;
+        state = State::kNormal;
         ++i;
       } else if (c == '\n') {
         out.push_back('\n');

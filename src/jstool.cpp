@@ -1,14 +1,15 @@
 #include "jstool.h"
+#include "icon_utils.h"
+#include "json_locator.h"
 #include "json_utils.h"
+#include "jsonl_utils.h"
 #include "mimetools.h"
 #include "string_utils.h"
-#include <Windows.h>
 #include <algorithm>
 #include <cctype>
 #include <commctrl.h>
 #include <cwctype>
-#include <nlohmann/json.hpp>
-#include <string>
+#include <memory>
 #include <strsafe.h>
 #include <uxtheme.h>
 #include <vector>
@@ -16,54 +17,734 @@
 #pragma comment(lib, "uxtheme.lib")
 #pragma comment(lib, "comctl32.lib")
 
-using json = nlohmann::json;
+using ojson = nlohmann::ordered_json;
 
 _ETL_IMPLEMENT
 
-// --------------------------------------------------------------------------------
-// 全局配置与选项状态
-// --------------------------------------------------------------------------------
-struct EmJsonOptions {
-  int eolMode = 0; // 0: Auto, 1: Win, 2: Unix
-  bool minKeepComments = false;
-  bool formatUseSpaces = true;
-  int formatSpaces = 4;
-  bool formatKeepIndent = false;
-};
-static EmJsonOptions g_options;
+namespace {
 
-// --------------------------------------------------------------------------------
-// 树视图数据结构 (修复 UAF 关键)
-// --------------------------------------------------------------------------------
+constexpr UINT_PTR kSearchDebounceTimerId = 1;
+constexpr UINT kSearchDebounceMs = 150;
+constexpr size_t kMaxTreePreviewUtf8Bytes = 256;
+constexpr size_t kMaxExpandAllBudget = 5000;
+
 struct JsonNodeData {
-  std::string path; // JSON Pointer 路径，例如 "/users/0/name"
+  std::string path; // RFC 6901 JSON Pointer
+  std::string displayKey;
 };
 
-// JSON Pointer 转义辅助函数 (参照 RFC 6901)
+struct RedrawGuard {
+  HWND hWnd = nullptr;
+  bool *pFlag = nullptr;
+  RedrawGuard(HWND h, bool *flag) : hWnd(h), pFlag(flag) {
+    if (pFlag != nullptr)
+      *pFlag = true;
+    if (hWnd != nullptr && IsWindow(hWnd))
+      SendMessageW(hWnd, WM_SETREDRAW, FALSE, 0);
+  }
+  ~RedrawGuard() {
+    if (hWnd != nullptr && IsWindow(hWnd)) {
+      SendMessageW(hWnd, WM_SETREDRAW, TRUE, 0);
+      InvalidateRect(hWnd, nullptr, TRUE);
+    }
+    if (pFlag != nullptr)
+      *pFlag = false;
+  }
+};
+
 std::string EscapeJsonPointer(const std::string &key) {
   std::string escaped;
+  escaped.reserve(key.size());
   for (char c : key) {
     if (c == '~')
       escaped += "~0";
     else if (c == '/')
       escaped += "~1";
     else
-      escaped += c;
+      escaped.push_back(c);
   }
   return escaped;
 }
 
-// --------------------------------------------------------------------------------
-// 辅助工具函数
-// --------------------------------------------------------------------------------
+std::string TruncateUtf8Safe(const std::string &s, size_t maxBytes,
+                             bool &truncated) {
+  if (s.size() <= maxBytes) {
+    truncated = false;
+    return s;
+  }
+  truncated = true;
+  size_t len = maxBytes;
+  while (len > 0 && (static_cast<unsigned char>(s[len]) & 0xC0) == 0x80) {
+    --len;
+  }
+  return s.substr(0, len);
+}
 
 void CleanStringW(wchar_t *sz) {
-  if (!sz)
+  if (sz == nullptr)
     return;
   while (*sz) {
     if (*sz == L'\r' || *sz == L'\n' || *sz == L'\t')
       *sz = L' ';
-    sz++;
+    ++sz;
+  }
+}
+
+std::wstring FormatNodeLabel(const std::string &displayKey,
+                             const ojson &val) {
+  std::wstring wKey = utf8_to_utf16(displayKey);
+  if (val.is_object()) {
+    return (wKey.empty() ? L"JSON" : wKey) + L" { }";
+  }
+  if (val.is_array()) {
+    return (wKey.empty() ? L"JSON" : wKey) + L" [ ]";
+  }
+
+  std::string previewUtf8;
+  if (val.is_string()) {
+    bool truncated = false;
+    const std::string &raw = val.get_ref<const std::string &>();
+    std::string head =
+        TruncateUtf8Safe(raw, kMaxTreePreviewUtf8Bytes, truncated);
+    previewUtf8 = "\"" + head + (truncated ? "...\"" : "\"");
+  } else {
+    std::string dumped = val.dump();
+    bool truncated = false;
+    previewUtf8 =
+        TruncateUtf8Safe(dumped, kMaxTreePreviewUtf8Bytes, truncated);
+    if (truncated)
+      previewUtf8 += "...";
+  }
+
+  std::wstring wVal = utf8_to_utf16(previewUtf8);
+  std::wstring label = wKey.empty() ? wVal : (wKey + L": " + wVal);
+  if (!label.empty())
+    CleanStringW(&label[0]);
+  return label;
+}
+
+std::wstring ToLowerW(std::wstring s) {
+  for (auto &c : s) {
+    c = static_cast<wchar_t>(towlower(c));
+  }
+  return s;
+}
+
+bool NodeMatchesQuery(const std::string &displayKey, const ojson &node,
+                      const std::wstring &queryLower) {
+  // Always match against key text (even for container nodes)
+  std::wstring keyW = utf8_to_utf16(displayKey);
+  if (!keyW.empty() &&
+      ToLowerW(keyW).find(queryLower) != std::wstring::npos) {
+    return true;
+  }
+
+  if (node.is_object()) {
+    std::wstring label =
+        (keyW.empty() ? L"JSON" : keyW) + L" { }";
+    return ToLowerW(label).find(queryLower) != std::wstring::npos;
+  }
+  if (node.is_array()) {
+    std::wstring label =
+        (keyW.empty() ? L"JSON" : keyW) + L" [ ]";
+    return ToLowerW(label).find(queryLower) != std::wstring::npos;
+  }
+
+  // Match against the FULL untruncated value so long strings past 256 bytes are searchable
+  std::string fullValUtf8 =
+      node.is_string() ? ("\"" + node.get_ref<const std::string &>() + "\"")
+                       : node.dump();
+  std::wstring fullValW = utf8_to_utf16(fullValUtf8);
+  std::wstring fullLabel = keyW.empty() ? fullValW : (keyW + L": " + fullValW);
+  if (!fullLabel.empty())
+    CleanStringW(&fullLabel[0]);
+  return ToLowerW(fullLabel).find(queryLower) != std::wstring::npos;
+}
+
+void CollectSearchMatches(const ojson &node, const std::string &displayKey,
+                          const std::string &path,
+                          const std::wstring &queryLower,
+                          std::vector<std::string> &results) {
+  if (NodeMatchesQuery(displayKey, node, queryLower)) {
+    results.push_back(path);
+  }
+
+  if (node.is_object()) {
+    for (auto it = node.begin(); it != node.end(); ++it) {
+      std::string childPath = path + "/" + EscapeJsonPointer(it.key());
+      CollectSearchMatches(it.value(), it.key(), childPath, queryLower,
+                           results);
+    }
+  } else if (node.is_array()) {
+    for (size_t i = 0; i < node.size(); ++i) {
+      std::string idxStr = std::to_string(i);
+      std::string childDisplay = "[" + idxStr + "]";
+      std::string childPath = path + "/" + idxStr;
+      CollectSearchMatches(node[i], childDisplay, childPath, queryLower,
+                           results);
+    }
+  }
+}
+
+void InsertJsonNode(HWND hTreeView, HTREEITEM hParent,
+                    const std::string &rawKey, const ojson &val,
+                    const std::string &parentPath, bool isArrayElement) {
+  std::string currentPath = parentPath;
+  std::string displayKey = rawKey;
+  if (!rawKey.empty()) {
+    if (isArrayElement) {
+      displayKey = "[" + rawKey + "]";
+    }
+    currentPath += "/" + EscapeJsonPointer(rawKey);
+  }
+
+  auto data = std::make_unique<JsonNodeData>(
+      JsonNodeData{currentPath, displayKey});
+  std::wstring label = FormatNodeLabel(displayKey, val);
+
+  TVINSERTSTRUCTW tvis{};
+  tvis.hParent = hParent;
+  tvis.hInsertAfter = TVI_LAST;
+  tvis.item.mask = TVIF_TEXT | TVIF_PARAM | TVIF_CHILDREN;
+  tvis.item.lParam = reinterpret_cast<LPARAM>(data.get());
+  tvis.item.pszText = const_cast<LPWSTR>(label.c_str());
+  tvis.item.cChildren =
+      ((val.is_object() || val.is_array()) && !val.empty()) ? 1 : 0;
+
+  if (TreeView_InsertItem(hTreeView, &tvis) != nullptr) {
+    data.release(); // Ownership transferred to TreeView (freed on TVN_DELETEITEMW)
+  }
+}
+
+std::wstring ReadDocumentTextW(HWND hwndView) {
+  if (hwndView == nullptr || !IsWindow(hwndView))
+    return {};
+
+  const UINT_PTR lineCount = Editor_GetLines(hwndView, POS_LOGICAL_W);
+  if (lineCount == 0)
+    return {};
+
+  std::wstring out;
+  out.reserve((std::min<size_t>)(lineCount * 64, 8u * 1024u * 1024u));
+  std::vector<wchar_t> lineBuf;
+
+  GET_LINE_INFO gli{};
+  gli.flags = FLAG_LOGICAL | FLAG_WITH_CRLF;
+
+  for (UINT_PTR y = 0; y < lineCount; ++y) {
+    gli.yLine = y;
+    gli.cch = 0;
+    const UINT_PTR req = Editor_GetLineW(hwndView, &gli, nullptr);
+    if (req <= 1)
+      continue;
+    if (lineBuf.size() < req)
+      lineBuf.resize(req);
+    gli.cch = req;
+    const UINT_PTR got = Editor_GetLineW(hwndView, &gli, lineBuf.data());
+    if (got > 1) {
+      const UINT_PTR copyLen = (std::min)(got, req) - 1;
+      out.append(lineBuf.data(), copyLen);
+    }
+  }
+  return out;
+}
+
+size_t SkipUtf8Bom(const std::string &utf8Text) noexcept {
+  if (utf8Text.size() >= 3 &&
+      static_cast<unsigned char>(utf8Text[0]) == 0xEF &&
+      static_cast<unsigned char>(utf8Text[1]) == 0xBB &&
+      static_cast<unsigned char>(utf8Text[2]) == 0xBF) {
+    return 3;
+  }
+  return 0;
+}
+
+std::string NormalizeWhitespaceAndEol(const std::string &input,
+                                      bool keepIndent,
+                                      const std::string &targetEol) {
+  std::string out;
+  out.reserve(input.size() + input.size() / 16);
+  const bool useCrlf = (targetEol == "\r\n");
+
+  for (size_t i = 0; i < input.size(); ++i) {
+    const char c = input[i];
+    if (c == '\r') {
+      continue;
+    }
+    if (c == '\n') {
+      if (!keepIndent) {
+        while (!out.empty() && (out.back() == ' ' || out.back() == '\t')) {
+          out.pop_back();
+        }
+      }
+      if (useCrlf)
+        out.push_back('\r');
+      out.push_back('\n');
+    } else {
+      out.push_back(c);
+    }
+  }
+  return out;
+}
+
+void CopyTextToClipboard(HWND hwndOwner, const std::wstring &text) {
+  if (!OpenClipboard(hwndOwner))
+    return;
+  EmptyClipboard();
+  const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+  HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+  if (hMem != nullptr) {
+    void *ptr = GlobalLock(hMem);
+    if (ptr != nullptr) {
+      memcpy(ptr, text.c_str(), bytes);
+      GlobalUnlock(hMem);
+      SetClipboardData(CF_UNICODETEXT, hMem);
+    } else {
+      GlobalFree(hMem);
+    }
+  }
+  CloseClipboard();
+}
+
+void SetTreeExpandedRecursive(HWND hTree, HTREEITEM hItem, UINT action,
+                              size_t &remainingBudget, bool &hitLimit) {
+  while (hItem != nullptr) {
+    if (action == TVE_EXPAND) {
+      if (remainingBudget == 0) {
+        hitLimit = true;
+        return;
+      }
+      --remainingBudget;
+    }
+    TreeView_Expand(hTree, hItem, action);
+    HTREEITEM hChild = TreeView_GetChild(hTree, hItem);
+    if (hChild != nullptr) {
+      SetTreeExpandedRecursive(hTree, hChild, action, remainingBudget,
+                               hitLimit);
+      if (hitLimit)
+        return;
+    }
+    hItem = TreeView_GetNextSibling(hTree, hItem);
+  }
+}
+
+HBITMAP ConvertToPargbBitmap(HBITMAP hSrc) {
+  if (hSrc == nullptr)
+    return nullptr;
+  BITMAP bm{};
+  if (!GetObjectW(hSrc, sizeof(bm), &bm) || bm.bmWidth <= 0 || bm.bmHeight <= 0)
+    return nullptr;
+
+  BITMAPINFO bi{};
+  bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+  bi.bmiHeader.biWidth = bm.bmWidth;
+  bi.bmiHeader.biHeight = bm.bmHeight; // bottom-up
+  bi.bmiHeader.biPlanes = 1;
+  bi.bmiHeader.biBitCount = 32;
+  bi.bmiHeader.biCompression = BI_RGB;
+
+  void *pBits = nullptr;
+  HDC hdc = GetDC(nullptr);
+  HBITMAP hDst =
+      CreateDIBSection(hdc, &bi, DIB_RGB_COLORS, &pBits, nullptr, 0);
+  if (hDst != nullptr && pBits != nullptr) {
+    GetDIBits(hdc, hSrc, 0, bm.bmHeight, pBits, &bi, DIB_RGB_COLORS);
+    DWORD *pixels = static_cast<DWORD *>(pBits);
+    const size_t count =
+        static_cast<size_t>(bm.bmWidth) * static_cast<size_t>(bm.bmHeight);
+
+    bool hasAlpha = false;
+    if (bm.bmBitsPixel == 32) {
+      for (size_t i = 0; i < count; ++i) {
+        if ((pixels[i] & 0xFF000000u) != 0) {
+          hasAlpha = true;
+          break;
+        }
+      }
+    }
+
+    if (hasAlpha) {
+      for (size_t i = 0; i < count; ++i) {
+        DWORD px = pixels[i];
+        DWORD a = (px >> 24) & 0xFFu;
+        DWORD r = ((px >> 16) & 0xFFu) * a / 255u;
+        DWORD g = ((px >> 8) & 0xFFu) * a / 255u;
+        DWORD b = (px & 0xFFu) * a / 255u;
+        pixels[i] = (a << 24) | (r << 16) | (g << 8) | b;
+      }
+    } else {
+      for (size_t i = 0; i < count; ++i) {
+        DWORD rgb = pixels[i] & 0x00FFFFFFu;
+        if (rgb == 0x00FFFFFFu) {
+          pixels[i] = 0x00000000u;
+        } else {
+          pixels[i] = 0xFF000000u | rgb;
+        }
+      }
+    }
+  }
+  ReleaseDC(nullptr, hdc);
+  return hDst;
+}
+
+HBITMAP ConvertIconToPargbBitmap(HICON hIcon) {
+  if (hIcon == nullptr)
+    return nullptr;
+  ICONINFO ii{};
+  if (!GetIconInfo(hIcon, &ii))
+    return nullptr;
+
+  HBITMAP hPargb = ConvertToPargbBitmap(ii.hbmColor);
+  if (ii.hbmColor != nullptr)
+    DeleteObject(ii.hbmColor);
+  if (ii.hbmMask != nullptr)
+    DeleteObject(ii.hbmMask);
+  return hPargb;
+}
+
+} // namespace
+
+// --------------------------------------------------------------------------------
+// MyCFrame 资源与配置管理
+// --------------------------------------------------------------------------------
+
+MyCFrame::~MyCFrame() { CleanupResources(); }
+
+HWND MyCFrame::GetHostHwnd() const noexcept {
+  if (m_hWndLastView != nullptr && IsWindow(m_hWndLastView))
+    return m_hWndLastView;
+  if (m_hWnd != nullptr && IsWindow(m_hWnd))
+    return m_hWnd;
+  return nullptr;
+}
+
+void MyCFrame::ResetCustomBarState() noexcept {
+  m_hCustomBar = nullptr;
+  m_hTreeView = nullptr;
+  m_hSearchBox = nullptr;
+  m_hBtnRefresh = nullptr;
+  m_hSearchStatus = nullptr;
+  m_nBarID = 0;
+}
+
+void MyCFrame::ClearMenuIconCache() {
+  for (auto &kv : m_menuIconCache) {
+    if (kv.second != nullptr)
+      DeleteObject(kv.second);
+  }
+  m_menuIconCache.clear();
+}
+
+void MyCFrame::CleanupResources() {
+  ClearMenuIconCache();
+  if (m_hUiFont != nullptr) {
+    DeleteObject(m_hUiFont);
+    m_hUiFont = nullptr;
+  }
+  if (m_hBarBrush != nullptr) {
+    DeleteObject(m_hBarBrush);
+    m_hBarBrush = nullptr;
+  }
+}
+
+void MyCFrame::LoadOptions() {
+  if (m_bOptionsLoaded)
+    return;
+  m_options.eolMode = GetProfileInt(L"EolMode", 0);
+  if (m_options.eolMode < 0 || m_options.eolMode > 2)
+    m_options.eolMode = 0;
+  m_options.minKeepComments = (GetProfileInt(L"MinKeepComments", 0) != 0);
+  m_options.formatUseSpaces = (GetProfileInt(L"FormatUseSpaces", 1) != 0);
+  m_options.formatSpaces = GetProfileInt(L"FormatSpaces", 4);
+  if (m_options.formatSpaces < 1 || m_options.formatSpaces > 16)
+    m_options.formatSpaces = 4;
+  m_options.formatKeepIndent = (GetProfileInt(L"FormatKeepIndent", 0) != 0);
+  m_bOptionsLoaded = true;
+}
+
+void MyCFrame::SaveOptions() {
+  WriteProfileInt(L"EolMode", m_options.eolMode);
+  WriteProfileInt(L"MinKeepComments", m_options.minKeepComments ? 1 : 0);
+  WriteProfileInt(L"FormatUseSpaces", m_options.formatUseSpaces ? 1 : 0);
+  WriteProfileInt(L"FormatSpaces", m_options.formatSpaces);
+  WriteProfileInt(L"FormatKeepIndent", m_options.formatKeepIndent ? 1 : 0);
+}
+
+bool MyCFrame::IsImeComposing(HWND hwnd) const {
+  if (hwnd == nullptr || !IsWindow(hwnd))
+    return false;
+  HIMC hImc = ImmGetContext(hwnd);
+  if (hImc == nullptr)
+    return false;
+  const LONG compLen = ImmGetCompositionStringW(hImc, GCS_COMPSTR, nullptr, 0);
+  ImmReleaseContext(hwnd, hImc);
+  return compLen > 0;
+}
+
+BOOL MyCFrame::PreTranslateMessage(HWND hwnd, MSG *pMsg) {
+  (void)hwnd;
+  if (pMsg == nullptr || pMsg->message < WM_KEYFIRST ||
+      pMsg->message > WM_KEYLAST) {
+    return FALSE;
+  }
+
+  HWND hFocus = GetFocus();
+  if (hFocus == nullptr || (hFocus != m_hSearchBox && hFocus != m_hTreeView &&
+                            hFocus != m_hBtnRefresh)) {
+    return FALSE;
+  }
+
+  if (pMsg->message == WM_SYSKEYDOWN || pMsg->message == WM_SYSKEYUP ||
+      pMsg->message == WM_SYSCHAR || (GetKeyState(VK_MENU) & 0x8000) != 0) {
+    return FALSE;
+  }
+
+  const bool ctrlDown = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+  if (ctrlDown && pMsg->message == WM_KEYDOWN) {
+    if (hFocus == m_hSearchBox &&
+        (pMsg->wParam == 'A' || pMsg->wParam == 'C' || pMsg->wParam == 'V' ||
+         pMsg->wParam == 'X' || pMsg->wParam == 'Z')) {
+      TranslateMessage(pMsg);
+      DispatchMessage(pMsg);
+      return TRUE;
+    }
+    return FALSE;
+  }
+
+  if (pMsg->message == WM_KEYDOWN) {
+    if (pMsg->wParam == VK_ESCAPE) {
+      if (!IsImeComposing(hFocus) && m_hWndLastView != nullptr &&
+          IsWindow(m_hWndLastView)) {
+        SetFocus(m_hWndLastView);
+        return TRUE;
+      }
+      return FALSE;
+    }
+
+    if (pMsg->wParam == VK_RETURN && hFocus == m_hSearchBox) {
+      if (!IsImeComposing(hFocus)) {
+        const bool shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        ExecuteSearch(false, shiftDown, true);
+        return TRUE;
+      }
+      return FALSE;
+    }
+
+    if (pMsg->wParam == VK_TAB) {
+      const bool shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+      HWND order[3] = {m_hSearchBox, m_hBtnRefresh, m_hTreeView};
+      int idx = -1;
+      for (int i = 0; i < 3; ++i) {
+        if (order[i] == hFocus) {
+          idx = i;
+          break;
+        }
+      }
+      if (idx >= 0) {
+        int next = shiftDown ? (idx + 2) % 3 : (idx + 1) % 3;
+        if (order[next] != nullptr && IsWindow(order[next])) {
+          SetFocus(order[next]);
+          return TRUE;
+        }
+      }
+    }
+  }
+
+  TranslateMessage(pMsg);
+  DispatchMessage(pMsg);
+  return TRUE;
+}
+
+void MyCFrame::SyncHostThemeAndDpi(HWND hwndView) {
+  HWND host =
+      (hwndView != nullptr && IsWindow(hwndView)) ? hwndView : GetHostHwnd();
+  UINT dpi = 0;
+  bool isVeryDark = false;
+
+  if (host != nullptr && IsWindow(host)) {
+    dpi = static_cast<UINT>(Editor_Info(host, EI_GET_DPI, 0));
+    isVeryDark = (Editor_Info(host, EI_IS_VERY_DARK, 0) == TRUE);
+  }
+  if (dpi == 0) {
+    HDC hdc = GetDC(host);
+    if (hdc != nullptr) {
+      dpi = static_cast<UINT>(GetDeviceCaps(hdc, LOGPIXELSY));
+      ReleaseDC(host, hdc);
+    }
+  }
+
+  m_nDpi = IconUtils::NormalizeDpi(dpi);
+  m_isVeryDark = isVeryDark;
+
+  if (m_cachedIconDpi != m_nDpi || m_cachedIconDark != m_isVeryDark) {
+    ClearMenuIconCache();
+    m_cachedIconDpi = m_nDpi;
+    m_cachedIconDark = m_isVeryDark;
+  }
+}
+
+HBITMAP MyCFrame::GetMenuIcon(UINT lightIconId, UINT darkIconId) {
+  const UINT resId =
+      IconUtils::ResolveThemeIconId(lightIconId, darkIconId, m_isVeryDark);
+  auto it = m_menuIconCache.find(resId);
+  if (it != m_menuIconCache.end())
+    return it->second;
+
+  const int iconSize = IconUtils::SelectMenuIconSizeForDpi(m_nDpi);
+  HICON hIcon = static_cast<HICON>(
+      LoadImageW(EEGetInstanceHandle(), MAKEINTRESOURCEW(resId), IMAGE_ICON,
+                 iconSize, iconSize, LR_DEFAULTCOLOR));
+  HBITMAP hPargb = ConvertIconToPargbBitmap(hIcon);
+  if (hIcon != nullptr)
+    DestroyIcon(hIcon);
+
+  m_menuIconCache.emplace(resId, hPargb);
+  return hPargb;
+}
+
+void MyCFrame::RecreateUiFont() {
+  if (m_hUiFont != nullptr) {
+    DeleteObject(m_hUiFont);
+    m_hUiFont = nullptr;
+  }
+
+  NONCLIENTMETRICSW ncm{};
+  ncm.cbSize = sizeof(ncm);
+
+  using SpiForDpiFn = BOOL(WINAPI *)(UINT, UINT, PVOID, UINT, UINT);
+  static const auto spiForDpi = []() noexcept -> SpiForDpiFn {
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    return (user32 != nullptr)
+               ? reinterpret_cast<SpiForDpiFn>(
+                     GetProcAddress(user32, "SystemParametersInfoForDpi"))
+               : nullptr;
+  }();
+
+  const bool ok =
+      (spiForDpi != nullptr)
+          ? (spiForDpi(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0, m_nDpi) !=
+             FALSE)
+          : (SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm,
+                                   0) != FALSE);
+  if (ok) {
+    LOGFONTW lf = ncm.lfMessageFont;
+    if (spiForDpi == nullptr) {
+      lf.lfHeight = -MulDiv(9, static_cast<int>(m_nDpi), 72);
+    }
+    StringCchCopyW(lf.lfFaceName, LF_FACESIZE, L"Segoe UI");
+    m_hUiFont = CreateFontIndirectW(&lf);
+  }
+  if (m_hUiFont == nullptr) {
+    m_hUiFont = CreateFontW(-MulDiv(9, static_cast<int>(m_nDpi), 72), 0, 0, 0,
+                            FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS,
+                            L"Segoe UI");
+  }
+}
+
+void MyCFrame::RefreshThemeAndDpi(HWND hwndView) {
+  SyncHostThemeAndDpi(hwndView);
+
+  HWND host =
+      (hwndView != nullptr && IsWindow(hwndView)) ? hwndView : GetHostHwnd();
+  const bool isVeryDark = m_isVeryDark;
+
+  if (host != nullptr && IsWindow(host)) {
+    LRESULT back = Editor_Info(host, EI_GET_BAR_BACK_COLOR, 0);
+    LRESULT text = Editor_Info(host, EI_GET_BAR_TEXT_COLOR, 0);
+    const COLORREF crBack = static_cast<COLORREF>(back);
+    const COLORREF crText = static_cast<COLORREF>(text);
+
+    // RGB(0, 0, 0) is a valid pure-black dark-mode color; only reject CLR_INVALID
+    // or the uninitialized (0, 0) pair when the host is not in very-dark mode.
+    const bool validPair = (crBack != CLR_INVALID && crText != CLR_INVALID &&
+                            !(back == 0 && text == 0 && !isVeryDark));
+    m_crBarBack = validPair ? crBack : GetSysColor(COLOR_WINDOW);
+    m_crBarText = validPair ? crText : GetSysColor(COLOR_WINDOWTEXT);
+  } else {
+    m_crBarBack = GetSysColor(COLOR_WINDOW);
+    m_crBarText = GetSysColor(COLOR_WINDOWTEXT);
+  }
+
+  RecreateUiFont();
+
+  if (m_hBarBrush != nullptr) {
+    DeleteObject(m_hBarBrush);
+    m_hBarBrush = nullptr;
+  }
+  m_hBarBrush = CreateSolidBrush(m_crBarBack);
+
+  HWND controls[] = {m_hTreeView, m_hSearchBox, m_hBtnRefresh, m_hSearchStatus};
+  for (HWND hCtrl : controls) {
+    if (hCtrl != nullptr && IsWindow(hCtrl) && m_hUiFont != nullptr) {
+      SendMessageW(hCtrl, WM_SETFONT, reinterpret_cast<WPARAM>(m_hUiFont),
+                   TRUE);
+    }
+  }
+
+  if (m_hTreeView != nullptr && IsWindow(m_hTreeView)) {
+    SetWindowTheme(m_hTreeView, isVeryDark ? L"DarkMode_Explorer" : L"Explorer",
+                   nullptr);
+    TreeView_SetBkColor(m_hTreeView, m_crBarBack);
+    TreeView_SetTextColor(m_hTreeView, m_crBarText);
+    TreeView_SetIndent(m_hTreeView, ScaleDpi(20));
+  }
+  if (m_hSearchBox != nullptr && IsWindow(m_hSearchBox)) {
+    SetWindowTheme(m_hSearchBox, isVeryDark ? L"DarkMode_CFD" : L"Explorer",
+                   nullptr);
+  }
+  if (m_hBtnRefresh != nullptr && IsWindow(m_hBtnRefresh)) {
+    SetWindowTheme(m_hBtnRefresh,
+                   isVeryDark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
+  }
+}
+
+void MyCFrame::LayoutCustomBar(HWND hContainer) {
+  if (hContainer == nullptr || !IsWindow(hContainer))
+    return;
+  RECT rc{};
+  GetClientRect(hContainer, &rc);
+  const int w = (std::max)(0, static_cast<int>(rc.right - rc.left));
+  const int h = (std::max)(0, static_cast<int>(rc.bottom - rc.top));
+
+  const int rowH = ScaleDpi(24);
+  const int btnW = ScaleDpi(68);
+  const int statusW = ScaleDpi(54);
+  const int pad = ScaleDpi(2);
+
+  int searchW = w - btnW - statusW - pad * 2;
+  if (searchW < ScaleDpi(40)) {
+    searchW = (std::max)(0, w - btnW - pad);
+    if (m_hSearchBox != nullptr)
+      MoveWindow(m_hSearchBox, 0, 0, searchW, rowH, TRUE);
+    if (m_hSearchStatus != nullptr)
+      ShowWindow(m_hSearchStatus, SW_HIDE);
+    if (m_hBtnRefresh != nullptr)
+      MoveWindow(m_hBtnRefresh, searchW + pad, 0,
+                 (std::max)(0, w - searchW - pad), rowH, TRUE);
+  } else {
+    if (m_hSearchBox != nullptr)
+      MoveWindow(m_hSearchBox, 0, 0, searchW, rowH, TRUE);
+    if (m_hSearchStatus != nullptr) {
+      ShowWindow(m_hSearchStatus, SW_SHOW);
+      MoveWindow(m_hSearchStatus, searchW + pad, 0, statusW, rowH, TRUE);
+    }
+    if (m_hBtnRefresh != nullptr)
+      MoveWindow(m_hBtnRefresh, searchW + pad + statusW + pad, 0,
+                 (std::max)(0, w - (searchW + pad + statusW + pad)), rowH,
+                 TRUE);
+  }
+
+  if (m_hTreeView != nullptr) {
+    MoveWindow(m_hTreeView, 0, rowH + pad, w, (std::max)(0, h - rowH - pad),
+               TRUE);
+  }
+}
+
+void MyCFrame::SetSearchStatusText(const wchar_t *text) {
+  if (m_hSearchStatus != nullptr && IsWindow(m_hSearchStatus)) {
+    SetWindowTextW(m_hSearchStatus, text != nullptr ? text : L"");
   }
 }
 
@@ -71,1081 +752,1097 @@ void CleanStringW(wchar_t *sz) {
 // 核心 JSON 处理函数
 // --------------------------------------------------------------------------------
 
-void ProcessJson(HWND hwnd, int commandId) {
-  try {
-    UINT_PTR selSize = Editor_GetSelTextW(hwnd, 0, nullptr);
-    std::wstring selectedText;
-    bool allSelected = false;
+void MyCFrame::ProcessJson(HWND hwnd, int commandId) {
+  LoadOptions();
+  bool allSelected = false;
+  POINT_PTR ptOldStart{0, 0};
+  POINT_PTR ptOldEnd{0, 0};
 
-    // 如果没有选择文本，则自动选择全文
+  try {
+    Editor_GetSelStart(hwnd, POS_LOGICAL_W, &ptOldStart);
+    Editor_GetSelEnd(hwnd, POS_LOGICAL_W, &ptOldEnd);
+
+    UINT_PTR selSize = Editor_GetSelTextW(hwnd, 0, nullptr);
     if (selSize <= 1) {
       Editor_ExecCommand(hwnd, EEID_EDIT_SELECT_ALL);
       selSize = Editor_GetSelTextW(hwnd, 0, nullptr);
       allSelected = true;
     }
 
-    if (selSize > 1) {
-      std::vector<wchar_t> buffer(selSize);
-      Editor_GetSelTextW(hwnd, selSize, buffer.data());
-      selectedText = buffer.data();
+    if (selSize <= 1) {
+      Editor_SetStatusW(hwnd, L"Document is empty.");
+      return;
     }
 
-    if (selectedText.length() < 2)
+    std::wstring selectedText(selSize, L'\0');
+    Editor_GetSelTextW(hwnd, selSize, &selectedText[0]);
+    selectedText.resize(selSize - 1);
+
+    if (selectedText.empty()) {
+      Editor_SetStatusW(hwnd, L"Document is empty.");
       return;
+    }
 
     std::string utf8Text = utf16_to_utf8(selectedText);
+    const size_t bomOffset = SkipUtf8Bom(utf8Text);
+    std::string rawJson =
+        (bomOffset > 0) ? utf8Text.substr(bomOffset) : utf8Text;
+
     std::string resultUtf8;
+    const bool wantKeepComments =
+        (commandId == IDM_JSON_MINIFY && m_options.minKeepComments);
 
-    size_t bomOffset = 0;
-    if (utf8Text.size() >= 3 && (unsigned char)utf8Text[0] == 0xEF &&
-        (unsigned char)utf8Text[1] == 0xBB &&
-        (unsigned char)utf8Text[2] == 0xBF) {
-      bomOffset = 3;
-    }
-
-    // 提取顶部的注释 (Min/Format 保留功能)
     std::string topComments;
-    if (g_options.minKeepComments) {
-      size_t i = bomOffset;
-      while (i < utf8Text.length()) {
-        if (isspace((unsigned char)utf8Text[i])) {
-          i++;
+    if (wantKeepComments) {
+      size_t i = 0;
+      while (i < rawJson.length()) {
+        if (std::isspace(static_cast<unsigned char>(rawJson[i]))) {
+          ++i;
           continue;
         }
-        if (utf8Text[i] == '/' && i + 1 < utf8Text.length() &&
-            utf8Text[i + 1] == '/') {
-          size_t end = utf8Text.find('\n', i);
+        if (rawJson[i] == '/' && i + 1 < rawJson.length() &&
+            rawJson[i + 1] == '/') {
+          size_t end = rawJson.find('\n', i + 2);
           if (end == std::string::npos)
-            end = utf8Text.length();
-          topComments += utf8Text.substr(i, end - i) + "\n";
+            end = rawJson.length();
+          topComments += rawJson.substr(i, end - i) + "\n";
           i = end;
-        } else if (utf8Text[i] == '/' && i + 1 < utf8Text.length() &&
-                   utf8Text[i + 1] == '*') {
-          size_t end = utf8Text.find("*/", i);
-          if (end == std::string::npos)
-            end = utf8Text.length() - 2;
-          topComments += utf8Text.substr(i, end + 2 - i) + "\n";
-          i = end + 2;
+        } else if (rawJson[i] == '/' && i + 1 < rawJson.length() &&
+                   rawJson[i + 1] == '*') {
+          size_t end = rawJson.find("*/", i + 2);
+          if (end == std::string::npos) {
+            topComments += rawJson.substr(i) + "\n";
+            i = rawJson.length();
+          } else {
+            topComments += rawJson.substr(i, end + 2 - i) + "\n";
+            i = end + 2;
+          }
         } else {
-          break; // 非注释遇到结束
+          break;
         }
       }
     }
 
-    std::string strictJson = ConvertJson5ToJson(
-        bomOffset > 0 ? utf8Text.substr(bomOffset) : utf8Text);
+    std::string strictJson = ConvertJson5ToJson(rawJson);
+    const int indentSize =
+        m_options.formatUseSpaces ? m_options.formatSpaces : 1;
+    const char indentChar = m_options.formatUseSpaces ? ' ' : '\t';
 
-    int indentSize = g_options.formatUseSpaces ? g_options.formatSpaces : 1;
-    char indentChar = g_options.formatUseSpaces ? ' ' : '\t';
-
-    if (commandId == IDM_JSON_SORT) {
-      json j = json::parse(strictJson, nullptr, true, true);
-      resultUtf8 = j.dump(indentSize, indentChar);
-    } else if (commandId == IDM_JSON_FORMAT) {
-      nlohmann::ordered_json oj =
-          nlohmann::ordered_json::parse(strictJson, nullptr, true, true);
-      resultUtf8 = oj.dump(indentSize, indentChar);
-    } else if (commandId == IDM_JSON_MINIFY) {
-      nlohmann::ordered_json oj =
-          nlohmann::ordered_json::parse(strictJson, nullptr, true, true);
-      resultUtf8 = oj.dump();
-    } else {
-      return;
+    JsonLineMode lineMode = JsonLineMode::kFormat;
+    bool processedOk = false;
+    try {
+      if (commandId == IDM_JSON_SORT) {
+        lineMode = JsonLineMode::kSort;
+        nlohmann::json j =
+            nlohmann::json::parse(strictJson, nullptr, true, true);
+        resultUtf8 = j.dump(indentSize, indentChar);
+        processedOk = true;
+      } else if (commandId == IDM_JSON_FORMAT) {
+        lineMode = JsonLineMode::kFormat;
+        ojson oj = ojson::parse(strictJson, nullptr, true, true);
+        resultUtf8 = oj.dump(indentSize, indentChar);
+        processedOk = true;
+      } else if (commandId == IDM_JSON_MINIFY) {
+        lineMode = JsonLineMode::kMinify;
+        ojson oj = ojson::parse(strictJson, nullptr, true, true);
+        resultUtf8 = oj.dump();
+        processedOk = true;
+      } else {
+        return;
+      }
+    } catch (const nlohmann::json::parse_error &) {
+      if (ProcessJsonLines(rawJson, lineMode, resultUtf8)) {
+        processedOk = true;
+      } else {
+        throw;
+      }
     }
 
-    // 处理顶部注释 (仅在 Min/Format/Sort 时)
-    if (g_options.minKeepComments && !topComments.empty()) {
+    if (!processedOk)
+      return;
+
+    if (wantKeepComments && !topComments.empty()) {
       resultUtf8 = topComments + resultUtf8;
     }
 
-    // 处理空行缩进剥离 (NOT recommended 默认没勾 -> 剥离空格回车)
-    if (!g_options.formatKeepIndent) {
-      std::string cleaned;
-      cleaned.reserve(resultUtf8.size());
-      for (size_t i = 0; i < resultUtf8.length(); ++i) {
-        if (resultUtf8[i] == '\n') {
-          // Remove trailing spaces/tabs before newline
-          while (!cleaned.empty() &&
-                 (cleaned.back() == ' ' || cleaned.back() == '\t' ||
-                  cleaned.back() == '\r')) {
-            cleaned.pop_back();
-          }
-        }
-        cleaned += resultUtf8[i];
-      }
-      resultUtf8 = cleaned;
-    }
-
-    // 处理换行符 (EOL)
     std::string targetEol = "\r\n";
-    if (g_options.eolMode == 1)
+    if (m_options.eolMode == 1)
       targetEol = "\r\n";
-    else if (g_options.eolMode == 2)
+    else if (m_options.eolMode == 2)
       targetEol = "\n";
     else {
-      // Auto detect
       if (utf8Text.find("\r\n") != std::string::npos)
         targetEol = "\r\n";
-      else if (utf8Text.find("\n") != std::string::npos)
+      else if (utf8Text.find('\n') != std::string::npos)
         targetEol = "\n";
     }
 
-    if (targetEol == "\r\n") {
-      std::string eolFixed;
-      eolFixed.reserve(resultUtf8.size() * 1.05);
-      for (size_t i = 0; i < resultUtf8.size(); ++i) {
-        if (resultUtf8[i] == '\n' && (i == 0 || resultUtf8[i - 1] != '\r')) {
-          eolFixed += "\r\n";
-        } else {
-          eolFixed += resultUtf8[i];
-        }
-      }
-      resultUtf8 = eolFixed;
-    } else if (targetEol == "\n") {
-      std::string eolFixed;
-      eolFixed.reserve(resultUtf8.size());
-      for (size_t i = 0; i < resultUtf8.size(); ++i) {
-        if (resultUtf8[i] == '\r' && i + 1 < resultUtf8.size() &&
-            resultUtf8[i + 1] == '\n') {
-          continue; // Skip \r
-        }
-        eolFixed += resultUtf8[i];
-      }
-      resultUtf8 = eolFixed;
-    }
+    resultUtf8 = NormalizeWhitespaceAndEol(resultUtf8,
+                                           m_options.formatKeepIndent,
+                                           targetEol);
 
     Editor_InsertW(hwnd, utf8_to_utf16(resultUtf8).c_str());
 
     if (allSelected) {
       POINT_PTR pt = {0, 0};
-      Editor_SetCaretPos(hwnd, TRUE, &pt);
+      Editor_SetCaretPos(hwnd, POS_LOGICAL_W, &pt);
     }
 
-    // 格式化成功后清除状态栏的错误信息
-    Editor_SetStatusW(hwnd, L"JSON formatted successfully.");
-  } catch (const json::parse_error &e) {
-    std::wstring errorMsg = L"JSON Parse Error: ";
-    errorMsg += utf8_to_utf16(e.what());
+    Editor_SetStatusW(hwnd, L"JSON processed successfully.");
+  } catch (const nlohmann::json::parse_error &e) {
+    if (allSelected) {
+      Editor_SetCaretPos(hwnd, POS_LOGICAL_W, &ptOldStart);
+      Editor_SetCaretPosEx(hwnd, POS_LOGICAL_W, &ptOldEnd, TRUE);
+    }
+    std::wstring errorMsg = L"JSON Parse Error: " + utf8_to_utf16(e.what());
     Editor_SetStatusW(hwnd, errorMsg.c_str());
   } catch (const std::exception &e) {
-    std::wstring errorMsg = L"JSTool Error: ";
-    errorMsg += utf8_to_utf16(e.what());
+    if (allSelected) {
+      Editor_SetCaretPos(hwnd, POS_LOGICAL_W, &ptOldStart);
+      Editor_SetCaretPosEx(hwnd, POS_LOGICAL_W, &ptOldEnd, TRUE);
+    }
+    std::wstring errorMsg = L"JSTool Error: " + utf8_to_utf16(e.what());
     Editor_SetStatusW(hwnd, errorMsg.c_str());
   }
 }
 
 // --------------------------------------------------------------------------------
-// 树视图实现逻辑
+// 树视图导航与搜索
 // --------------------------------------------------------------------------------
 
-#define IDC_TXT_SEARCH 1002
-static bool DoSearchJson(const json *current, const std::string &keyName,
-                         const std::wstring &query,
-                         std::vector<std::string> &path,
-                         const std::string &parentPath) {
-  // 构造当前路径
-  std::string myPath = parentPath;
-  if (!keyName.empty()) {
-    myPath += "/" + EscapeJsonPointer(keyName);
-  }
+void MyCFrame::JumpToPath(HWND hwndView, const std::string &path) {
+  if (hwndView == nullptr || !IsWindow(hwndView))
+    return;
 
-  path.push_back(myPath);
-
-  wchar_t buffer[1024];
-  std::wstring wKey = utf8_to_utf16(keyName);
-
-  if (current->is_object()) {
-    StringCchPrintfW(buffer, 1024, L"%s { }",
-                     wKey.empty() ? L"JSON" : wKey.c_str());
-  } else if (current->is_array()) {
-    StringCchPrintfW(buffer, 1024, L"%s [ ]",
-                     wKey.empty() ? L"JSON" : wKey.c_str());
-  } else {
-    std::wstring wVal = utf8_to_utf16(current->dump());
-    if (wKey.empty())
-      StringCchPrintfW(buffer, 1024, L"%s", wVal.c_str());
-    else
-      StringCchPrintfW(buffer, 1024, L"%s: %s", wKey.c_str(), wVal.c_str());
-  }
-  CleanStringW(buffer);
-
-  std::wstring sNode = buffer;
-  for (auto &c : sNode)
-    c = towlower(c);
-
-  if (sNode.find(query) != std::wstring::npos) {
-    return true;
-  }
-
-  if (current->is_object()) {
-    for (auto it = current->begin(); it != current->end(); ++it) {
-      if (DoSearchJson(&it.value(), it.key(), query, path, myPath))
-        return true;
-    }
-  } else if (current->is_array()) {
-    for (size_t i = 0; i < current->size(); ++i) {
-      char idx[32];
-      sprintf_s(idx, "%zu", i); // 修正为与 UpdateTreeView 一致的路径格式
-      if (DoSearchJson(&(*current)[i], idx, query, path, myPath))
-        return true;
-    }
-  }
-
-  path.pop_back();
-  return false;
-}
-
-// 解码 JSON Pointer 转义字符
-std::string UnescapeJsonPointer(const std::string &path) {
-  std::string unescaped;
-  for (size_t i = 0; i < path.length(); ++i) {
-    if (path[i] == '~' && i + 1 < path.length()) {
-      if (path[i + 1] == '0') {
-        unescaped += '~';
-        i++;
-      } else if (path[i + 1] == '1') {
-        unescaped += '/';
-        i++;
-      } else {
-        unescaped += path[i];
-      }
-    } else {
-      unescaped += path[i];
-    }
-  }
-  return unescaped;
-}
-
-// 辅助：跳过空白字符
-void SkipWhitespace(const wchar_t *&p) {
-  while (*p && iswspace(*p))
-    p++;
-}
-
-// 辅助：跳过一个完整的 JSON 值（对象、数组、字符串或基本类型）
-void SkipJsonValue(const wchar_t *&p) {
-  SkipWhitespace(p);
-  if (*p == L'{') {
-    int depth = 1;
-    p++;
-    bool inString = false;
-    while (*p && depth > 0) {
-      if (*p == L'\"' && *(p - 1) != L'\\')
-        inString = !inString;
-      else if (!inString) {
-        if (*p == L'{')
-          depth++;
-        else if (*p == L'}')
-          depth--;
-      }
-      p++;
-    }
-  } else if (*p == L'[') {
-    int depth = 1;
-    p++;
-    bool inString = false;
-    while (*p && depth > 0) {
-      if (*p == L'\"' && *(p - 1) != L'\\')
-        inString = !inString;
-      else if (!inString) {
-        if (*p == L'[')
-          depth++;
-        else if (*p == L']')
-          depth--;
-      }
-      p++;
-    }
-  } else if (*p == L'\"') {
-    p++;
-    while (*p && (*p != L'\"' || *(p - 1) == L'\\'))
-      p++;
-    if (*p == L'\"')
-      p++;
-  } else {
-    while (*p && !iswspace(*p) && *p != L',' && *p != L']' && *p != L'}')
-      p++;
-  }
-}
-
-// 更加精准的层级跳转：流式结构扫描器
-void JumpToPath(HWND hwndView, const std::string &path) {
   if (path.empty() || path == "/") {
     POINT_PTR pt = {0, 0};
-    Editor_SetCaretPos(hwndView, 1, &pt);
+    Editor_SetCaretPos(hwndView, POS_LOGICAL_W, &pt);
     return;
   }
 
-  // 1. 获取全文 (使用可靠的全选读取方案)
-  POINT_PTR ptOldStart, ptOldEnd;
-  Editor_GetSelStart(hwndView, 1, &ptOldStart);
-  Editor_GetSelEnd(hwndView, 1, &ptOldEnd);
-
-  Editor_ExecCommand(hwndView, EEID_EDIT_SELECT_ALL);
-  UINT_PTR nRequired = Editor_GetSelTextW(hwndView, 0, NULL);
-  std::wstring wText;
-  if (nRequired > 1) {
-    wText.resize(nRequired - 1);
-    Editor_GetSelTextW(hwndView, nRequired, &wText[0]);
-  }
-
-  // 立即还原选择，不影响后续处理
-  Editor_SetCaretPos(hwndView, 1, &ptOldStart);
-  Editor_SetCaretPosEx(hwndView, 1, &ptOldEnd, TRUE);
-
+  std::wstring wText = ReadDocumentTextW(hwndView);
   if (wText.empty())
     return;
 
-  // 2. 解析路径组件
-  std::vector<std::string> components;
-  std::string current;
-  for (size_t i = 1; i < path.length(); ++i) {
-    if (path[i] == '/') {
-      components.push_back(UnescapeJsonPointer(current));
-      current.clear();
-    } else {
-      current += path[i];
-    }
-  }
-  if (!current.empty())
-    components.push_back(UnescapeJsonPointer(current));
-
-  // 3. 开始结构化扫描
-  const wchar_t *start = wText.c_str();
-  const wchar_t *p = start;
-  const wchar_t *matchStart = p; // 记录最后一个成功匹配项的起始位置
-
-  for (size_t i = 0; i < components.size(); ++i) {
-    const auto &comp = components[i];
-    SkipWhitespace(p);
-    matchStart = p;
-
-    bool isIndex =
-        !comp.empty() && std::all_of(comp.begin(), comp.end(), ::isdigit);
-
-    if (isIndex) {
-      if (*p == L'[') {
-        p++; // 跳过 [
-        int targetIdx = std::stoi(comp);
-        for (int k = 0; k < targetIdx; ++k) {
-          SkipJsonValue(p);
-          SkipWhitespace(p);
-          if (*p == L',')
-            p++; // 跳过分隔符
-        }
-        SkipWhitespace(p);
-        matchStart = p; // 将高亮起始点移至数组元素开始处
-        if (i == components.size() - 1) {
-          SkipJsonValue(
-              p); // 如果是最后一个组件，计算该元素的完整结束位置以实现全量高亮
-        }
-      }
-    } else {
-      if (*p == L'{')
-        p++; // 进入对象
-      std::wstring targetKey = L"\"" + utf8_to_utf16(comp) + L"\"";
-      const wchar_t *found = wcsstr(p, targetKey.c_str());
-      if (found) {
-        matchStart = found;
-        p = found + targetKey.length(); // 移动到 Key 之后
-        if (i == components.size() - 1) {
-          // 如果是最后一个 Key，我们只高亮这个 Key，不包含冒号
-        } else {
-          while (*p && *p != L':')
-            p++;
-          if (*p == L':')
-            p++;
-        }
-      } else {
-        break; // 路径不匹配
-      }
-    }
+  SourceSpan span = LocateJsonPointer(wText, path, m_isJsonLines);
+  if (!span.found) {
+    Editor_SetStatusW(hwndView, L"Could not locate node in document.");
+    return;
   }
 
-  // 4. 计算逻辑偏移并跳转（处理起止两个点以实现高亮）
-  size_t startOffset = matchStart - start;
-  size_t endOffset = p - start;
-
-  POINT_PTR ptStart = {0, 0};
-  POINT_PTR ptEnd = {0, 0};
-
-  auto OffsetToPoint = [&](size_t offset, POINT_PTR &pt) {
+  auto offsetToPoint = [&](size_t offset, POINT_PTR &pt) {
     pt.y = 0;
     pt.x = 0;
-    for (size_t k = 0; k < offset; ++k) {
+    const size_t limit = (std::min)(offset, wText.size());
+    for (size_t k = 0; k < limit; ++k) {
       if (wText[k] == L'\n') {
-        pt.y++;
+        ++pt.y;
         pt.x = 0;
       } else if (wText[k] != L'\r') {
-        pt.x++;
+        ++pt.x;
       }
     }
   };
 
-  OffsetToPoint(startOffset, ptStart);
-  OffsetToPoint(endOffset, ptEnd);
+  POINT_PTR ptStart{0, 0};
+  POINT_PTR ptEnd{0, 0};
+  offsetToPoint(span.startOffset, ptStart);
+  offsetToPoint(span.endOffset, ptEnd);
 
-  // 5. 选中并居中
-  // 第一步：设置锚点（起始位置）
-  Editor_SetCaretPos(hwndView, 1, &ptStart);
-  // 第二步：扩展选择到结束位置，并强制居中滚动
-  // 我们直接调用 SendMessage 以使用复合标志位 (bExtend=TRUE,
-  // Flags=POS_SCROLL_CENTER | POS_SCROLL_ALWAYS)
+  Editor_SetCaretPos(hwndView, POS_LOGICAL_W, &ptStart);
   SNDMSG(hwndView, EE_SET_CARET_POS,
-         MAKEWPARAM(1, TRUE | POS_SCROLL_CENTER | POS_SCROLL_ALWAYS),
-         (LPARAM)&ptEnd);
-
+         MAKEWPARAM(POS_LOGICAL_W | POS_SCROLL_CENTER | POS_SCROLL_ALWAYS, TRUE),
+         reinterpret_cast<LPARAM>(&ptEnd));
   Editor_Redraw(hwndView, TRUE);
 }
 
-void InsertJsonNode(HWND hTreeView, HTREEITEM hParent, const std::string &key,
-                    const json &val, const std::string &parentPath) {
-  wchar_t buffer[1024];
-  std::wstring wKey = utf8_to_utf16(key);
+void MyCFrame::SelectPathInTree(const std::string &pointerPath,
+                                bool keepSearchFocus) {
+  if (m_hTreeView == nullptr || !IsWindow(m_hTreeView))
+    return;
 
-  // 构造当前节点的完整路径 (用于 json_pointer)
-  std::string currentPath = parentPath;
-  if (!key.empty()) {
-    // 处理数组索引：如果是 [n] 格式，路径部分只需数字 n
-    std::string pathPart = key;
-    if (pathPart.length() >= 3 && pathPart.front() == '[' &&
-        pathPart.back() == ']') {
-      pathPart = pathPart.substr(1, pathPart.length() - 2);
+  std::vector<std::string> prefixes;
+  prefixes.push_back("");
+  if (!pointerPath.empty() && pointerPath != "/") {
+    size_t pos = (pointerPath[0] == '/') ? 1 : 0;
+    while (pos <= pointerPath.size()) {
+      size_t slash = pointerPath.find('/', pos);
+      if (slash == std::string::npos) {
+        prefixes.push_back(pointerPath);
+        break;
+      }
+      prefixes.push_back(pointerPath.substr(0, slash));
+      pos = slash + 1;
     }
-    currentPath += "/" + EscapeJsonPointer(pathPart);
   }
 
-  JsonNodeData *pData = new JsonNodeData{currentPath};
-
-  TVINSERTSTRUCTW tvis = {0};
-  tvis.hParent = hParent;
-  tvis.hInsertAfter = TVI_LAST;
-  tvis.item.mask = TVIF_TEXT | TVIF_PARAM | TVIF_CHILDREN;
-  tvis.item.lParam = (LPARAM)pData;
-
-  if (val.is_object()) {
-    StringCchPrintfW(buffer, 1024, L"%s { }",
-                     wKey.empty() ? L"JSON" : wKey.c_str());
-    tvis.item.cChildren = val.empty() ? 0 : 1;
-  } else if (val.is_array()) {
-    StringCchPrintfW(buffer, 1024, L"%s [ ]",
-                     wKey.empty() ? L"JSON" : wKey.c_str());
-    tvis.item.cChildren = val.empty() ? 0 : 1;
-  } else {
-    std::wstring wVal = utf8_to_utf16(val.dump());
-    if (wKey.empty())
-      StringCchPrintfW(buffer, 1024, L"%s", wVal.c_str());
-    else
-      StringCchPrintfW(buffer, 1024, L"%s: %s", wKey.c_str(), wVal.c_str());
-    tvis.item.cChildren = 0;
+  HTREEITEM hItem = TreeView_GetRoot(m_hTreeView);
+  for (size_t i = 1; i < prefixes.size() && hItem != nullptr; ++i) {
+    TreeView_Expand(m_hTreeView, hItem, TVE_EXPAND);
+    HTREEITEM hChild = TreeView_GetChild(m_hTreeView, hItem);
+    HTREEITEM hNext = nullptr;
+    while (hChild != nullptr) {
+      TVITEMW tvi{};
+      tvi.hItem = hChild;
+      tvi.mask = TVIF_PARAM;
+      if (TreeView_GetItem(m_hTreeView, &tvi)) {
+        JsonNodeData *pItemData =
+            reinterpret_cast<JsonNodeData *>(tvi.lParam);
+        if (pItemData != nullptr && pItemData->path == prefixes[i]) {
+          hNext = hChild;
+          break;
+        }
+      }
+      hChild = TreeView_GetNextSibling(m_hTreeView, hChild);
+    }
+    if (hNext == nullptr)
+      break;
+    hItem = hNext;
   }
-  CleanStringW(buffer);
-  tvis.item.pszText = buffer;
-  TreeView_InsertItem(hTreeView, &tvis);
+
+  if (hItem != nullptr) {
+    m_bProgrammaticSelect = keepSearchFocus;
+    TreeView_SelectSetFirstVisible(m_hTreeView, hItem);
+    TreeView_SelectItem(m_hTreeView, hItem);
+    m_bProgrammaticSelect = false;
+    if (keepSearchFocus && m_hWndLastView != nullptr &&
+        IsWindow(m_hWndLastView)) {
+      JumpToPath(m_hWndLastView, pointerPath);
+    }
+  }
+}
+
+void MyCFrame::ExecuteSearch(bool forceRefresh, bool backwards, bool navigate) {
+  if (m_hSearchBox == nullptr || !IsWindow(m_hSearchBox) ||
+      m_hTreeView == nullptr || !IsWindow(m_hTreeView)) {
+    return;
+  }
+
+  if (HWND hParent = GetParent(m_hSearchBox)) {
+    KillTimer(hParent, kSearchDebounceTimerId);
+  }
+
+  const int len = GetWindowTextLengthW(m_hSearchBox);
+  if (len <= 0) {
+    m_lastSearchQuery.clear();
+    m_searchResults.clear();
+    m_searchIndex = 0;
+    SetSearchStatusText(L"");
+    return;
+  }
+
+  std::wstring query(static_cast<size_t>(len) + 1, L'\0');
+  GetWindowTextW(m_hSearchBox, &query[0], len + 1);
+  query.resize(static_cast<size_t>(len));
+  std::wstring queryLower = ToLowerW(query);
+
+  if (!m_hasValidDoc) {
+    SetSearchStatusText(L"0 / 0");
+    return;
+  }
+
+  if (forceRefresh || queryLower != m_lastSearchQuery) {
+    m_lastSearchQuery = queryLower;
+    m_searchResults.clear();
+    m_searchIndex = 0;
+    CollectSearchMatches(m_jsonDoc, "", "", queryLower, m_searchResults);
+  } else if (!m_searchResults.empty()) {
+    if (backwards) {
+      m_searchIndex = (m_searchIndex == 0) ? (m_searchResults.size() - 1)
+                                           : (m_searchIndex - 1);
+    } else {
+      m_searchIndex = (m_searchIndex + 1) % m_searchResults.size();
+    }
+  }
+
+  if (m_searchResults.empty()) {
+    SetSearchStatusText(L"0 / 0");
+    return;
+  }
+
+  wchar_t statusBuf[64];
+  StringCchPrintfW(statusBuf, _countof(statusBuf), L"%zu / %zu",
+                   m_searchIndex + 1, m_searchResults.size());
+  SetSearchStatusText(statusBuf);
+
+  if (navigate) {
+    SelectPathInTree(m_searchResults[m_searchIndex], true);
+  }
+}
+
+void MyCFrame::ShowTreeContextMenu(HWND hTree, POINT screenPt) {
+  HTREEITEM hItem = TreeView_GetSelection(hTree);
+  if (hItem == nullptr)
+    return;
+
+  TVITEMW tvi{};
+  tvi.hItem = hItem;
+  tvi.mask = TVIF_PARAM;
+  if (!TreeView_GetItem(hTree, &tvi))
+    return;
+  JsonNodeData *pData = reinterpret_cast<JsonNodeData *>(tvi.lParam);
+
+  HMENU hMenu = CreatePopupMenu();
+  AppendMenuW(hMenu, MF_STRING | (pData != nullptr ? MF_ENABLED : MF_GRAYED),
+              IDM_TV_COPY_KEY, L"Copy &Key");
+  AppendMenuW(hMenu, MF_STRING | (pData != nullptr ? MF_ENABLED : MF_GRAYED),
+              IDM_TV_COPY_VALUE, L"Copy &Value");
+  AppendMenuW(hMenu, MF_STRING | (pData != nullptr ? MF_ENABLED : MF_GRAYED),
+              IDM_TV_COPY_PATH, L"Copy JSON &Pointer");
+  AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(hMenu, MF_STRING, IDM_TV_EXPAND_ALL, L"&Expand All");
+  AppendMenuW(hMenu, MF_STRING, IDM_TV_COLLAPSE_ALL, L"&Collapse All");
+
+  SetForegroundWindow(hTree);
+  const int cmd =
+      TrackPopupMenu(hMenu, TPM_LEFTALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
+                     screenPt.x, screenPt.y, 0, hTree, nullptr);
+  DestroyMenu(hMenu);
+
+  if (cmd == IDM_TV_COPY_KEY && pData != nullptr) {
+    CopyTextToClipboard(hTree, utf8_to_utf16(pData->displayKey));
+  } else if (cmd == IDM_TV_COPY_PATH && pData != nullptr) {
+    CopyTextToClipboard(
+        hTree, utf8_to_utf16(pData->path.empty() ? "/" : pData->path));
+  } else if (cmd == IDM_TV_COPY_VALUE && pData != nullptr) {
+    try {
+      const ojson &val =
+          pData->path.empty() ? m_jsonDoc
+                              : m_jsonDoc.at(ojson::json_pointer(pData->path));
+      std::string out = val.is_string() ? val.get<std::string>() : val.dump(2);
+      CopyTextToClipboard(hTree, utf8_to_utf16(out));
+    } catch (...) {
+    }
+  } else if (cmd == IDM_TV_EXPAND_ALL) {
+    size_t budget = kMaxExpandAllBudget;
+    bool hitLimit = false;
+    {
+      RedrawGuard guard(hTree, nullptr);
+      SetTreeExpandedRecursive(hTree, TreeView_GetRoot(hTree), TVE_EXPAND,
+                               budget, hitLimit);
+    }
+    if (hitLimit && m_hWndLastView != nullptr && IsWindow(m_hWndLastView)) {
+      Editor_SetStatusW(
+          m_hWndLastView,
+          L"Expand All capped at 5000 nodes to keep UI responsive.");
+    }
+  } else if (cmd == IDM_TV_COLLAPSE_ALL) {
+    size_t budget = kMaxExpandAllBudget;
+    bool hitLimit = false;
+    RedrawGuard guard(hTree, nullptr);
+    SetTreeExpandedRecursive(hTree, TreeView_GetRoot(hTree), TVE_COLLAPSE,
+                             budget, hitLimit);
+  }
 }
 
 void MyCFrame::UpdateTreeView(HWND hwndView) {
-  if (!m_hTreeView || !IsWindow(m_hTreeView))
+  if (m_hTreeView == nullptr || !IsWindow(m_hTreeView))
     return;
-
-  // 依赖传入的 hwndView（通常由 OnEvents/Toggle 提供），不乱猜焦点
-  if (!hwndView || !IsWindow(hwndView))
+  if (hwndView == nullptr || !IsWindow(hwndView))
+    return;
+  if (m_bUpdating)
     return;
 
   m_hWndLastView = hwndView;
+  m_isJsonLines = false;
+  m_hasValidDoc = false;
+  m_lastSearchQuery.clear();
+  m_searchResults.clear();
+  m_searchIndex = 0;
+  SetSearchStatusText(L"");
 
-  // 禁用重绘，减少闪烁
-  SendMessage(m_hTreeView, WM_SETREDRAW, FALSE, 0);
+  RedrawGuard guard(m_hTreeView, &m_bUpdating);
   TreeView_DeleteAllItems(m_hTreeView);
 
-  // 批量获取文本 (使用全选+获取选择文本，配合 m_bUpdating 守卫防止死循环)
-  if (m_bUpdating)
-    return;
-  m_bUpdating = true;
-
-  POINT_PTR ptSelStart, ptSelEnd;
-  Editor_GetSelStart(hwndView, 1, &ptSelStart);
-  Editor_GetSelEnd(hwndView, 1, &ptSelEnd);
-
-  Editor_ExecCommand(hwndView, EEID_EDIT_SELECT_ALL);
-  UINT_PTR nRequired = Editor_GetSelTextW(hwndView, 0, NULL);
-  std::wstring wText;
-  if (nRequired > 1) {
-    wText.resize(nRequired - 1);
-    Editor_GetSelTextW(hwndView, nRequired, &wText[0]);
-  }
-
-  // 还原选择状态
-  Editor_SetCaretPos(hwndView, 1, &ptSelStart);
-  Editor_SetCaretPosEx(hwndView, 1, &ptSelEnd, TRUE);
-
-  m_bUpdating = false;
-
-  // 清理多余空行，预防因只有回车导致解析失败
+  std::wstring wText = ReadDocumentTextW(hwndView);
   while (!wText.empty() && (wText.back() == L'\n' || wText.back() == L'\r')) {
     wText.pop_back();
   }
 
   if (wText.empty()) {
-    TVINSERTSTRUCTW tvis = {0};
+    m_jsonDoc = ojson();
+    TVINSERTSTRUCTW tvis{};
     tvis.hParent = TVI_ROOT;
     tvis.hInsertAfter = TVI_LAST;
     tvis.item.mask = TVIF_TEXT;
-    tvis.item.pszText = (LPWSTR)L"(Empty Document)";
+    tvis.item.pszText = const_cast<LPWSTR>(
+        L"(Empty document - open or paste JSON, then click Refresh)");
     TreeView_InsertItem(m_hTreeView, &tvis);
-  } else {
-    try {
-      std::string utf8Text = utf16_to_utf8(wText);
-      size_t bomOffset = 0;
-      if (utf8Text.size() >= 3 && (unsigned char)utf8Text[0] == 0xEF &&
-          (unsigned char)utf8Text[1] == 0xBB &&
-          (unsigned char)utf8Text[2] == 0xBF) {
-        bomOffset = 3;
-      }
-      std::string strictJson = ConvertJson5ToJson(
-          bomOffset > 0 ? utf8Text.substr(bomOffset) : utf8Text);
-      m_jsonDoc = json::parse(strictJson, nullptr, false,
-                              true); // Parse and store in memory
-      InsertJsonNode(m_hTreeView, TVI_ROOT, "", m_jsonDoc, "");
-
-      HTREEITEM hRoot = TreeView_GetRoot(m_hTreeView);
-      if (hRoot)
-        TreeView_Expand(m_hTreeView, hRoot, TVE_EXPAND);
-    } catch (const std::exception &e) {
-      TVINSERTSTRUCTW tvis = {0};
-      tvis.hParent = TVI_ROOT;
-      tvis.hInsertAfter = TVI_LAST;
-      tvis.item.mask = TVIF_TEXT;
-      std::wstring error = L"Parse Error: ";
-      error += utf8_to_utf16(e.what());
-      tvis.item.pszText = (LPWSTR)error.c_str();
-      TreeView_InsertItem(m_hTreeView, &tvis);
-    }
+    return;
   }
 
-  SendMessage(m_hTreeView, WM_SETREDRAW, TRUE, 0);
-  InvalidateRect(m_hTreeView, NULL, TRUE);
+  try {
+    std::string utf8Text = utf16_to_utf8(wText);
+    const size_t bomOffset = SkipUtf8Bom(utf8Text);
+    std::string rawJson =
+        (bomOffset > 0) ? utf8Text.substr(bomOffset) : utf8Text;
+
+    try {
+      std::string strictJson = ConvertJson5ToJson(rawJson);
+      m_jsonDoc = ojson::parse(strictJson, nullptr, true, true);
+      m_isJsonLines = false;
+    } catch (const nlohmann::json::parse_error &) {
+      if (!TryParseJsonLines(rawJson, m_jsonDoc)) {
+        throw;
+      }
+      m_isJsonLines = true;
+    }
+
+    m_hasValidDoc = true;
+    InsertJsonNode(m_hTreeView, TVI_ROOT, "", m_jsonDoc, "", false);
+    HTREEITEM hRoot = TreeView_GetRoot(m_hTreeView);
+    if (hRoot != nullptr)
+      TreeView_Expand(m_hTreeView, hRoot, TVE_EXPAND);
+  } catch (const std::exception &e) {
+    m_jsonDoc = ojson();
+    m_hasValidDoc = false;
+    std::wstring error = L"Parse Error: " + utf8_to_utf16(e.what());
+    TVINSERTSTRUCTW tvis{};
+    tvis.hParent = TVI_ROOT;
+    tvis.hInsertAfter = TVI_LAST;
+    tvis.item.mask = TVIF_TEXT;
+    tvis.item.pszText = const_cast<LPWSTR>(error.c_str());
+    TreeView_InsertItem(m_hTreeView, &tvis);
+  }
 }
 
 void MyCFrame::ToggleTreeView(HWND hwndView) {
-  if (m_hCustomBar && IsWindow(m_hCustomBar)) {
+  if (m_hCustomBar != nullptr && IsWindow(m_hCustomBar)) {
     Editor_CustomBarClose(hwndView, m_nBarID);
-    m_hCustomBar = NULL;
-    m_hTreeView = NULL;
-    m_nBarID = 0;
+    ResetCustomBarState();
+    return;
+  }
+
+  static bool classRegistered = false;
+  if (!classRegistered) {
+    WNDCLASSEXW wcx{};
+    wcx.cbSize = sizeof(wcx);
+    wcx.lpfnWndProc = CustomBarProc;
+    wcx.hInstance = EEGetInstanceHandle();
+    wcx.lpszClassName = L"EmJSONTreeViewContainer";
+    wcx.hbrBackground = nullptr;
+    RegisterClassExW(&wcx);
+    classRegistered = true;
+  }
+
+  INITCOMMONCONTROLSEX icex{};
+  icex.dwSize = sizeof(icex);
+  icex.dwICC = ICC_TREEVIEW_CLASSES;
+  InitCommonControlsEx(&icex);
+
+  HWND hContainer = CreateWindowExW(
+      0, L"EmJSONTreeViewContainer", L"",
+      WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS, 0, 0, 240, 400,
+      hwndView, nullptr, EEGetInstanceHandle(), nullptr);
+  if (hContainer == nullptr)
+    return;
+
+  m_hSearchBox = CreateWindowExW(
+      WS_EX_CLIENTEDGE, L"EDIT", L"",
+      WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | ES_LEFT, 0, 0, 120, 24,
+      hContainer, reinterpret_cast<HMENU>(IDC_TXT_SEARCH),
+      EEGetInstanceHandle(), nullptr);
+
+  m_hSearchStatus = CreateWindowExW(
+      0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_CENTER | SS_CENTERIMAGE,
+      122, 0, 48, 24, hContainer,
+      reinterpret_cast<HMENU>(IDC_LBL_SEARCH_STATUS), EEGetInstanceHandle(),
+      nullptr);
+
+  m_hBtnRefresh = CreateWindowExW(
+      0, L"BUTTON", L"Refresh", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 172, 0,
+      68, 24, hContainer, reinterpret_cast<HMENU>(IDC_REFRESH_BUTTON),
+      EEGetInstanceHandle(), nullptr);
+
+  m_hTreeView = CreateWindowExW(
+      WS_EX_CLIENTEDGE, WC_TREEVIEWW, L"",
+      WS_CHILD | WS_VISIBLE | TVS_HASLINES | TVS_HASBUTTONS | TVS_LINESATROOT |
+          TVS_SHOWSELALWAYS | WS_HSCROLL | WS_VSCROLL,
+      0, 26, 240, 374, hContainer, reinterpret_cast<HMENU>(IDC_TREE_VIEW),
+      EEGetInstanceHandle(), nullptr);
+
+  if (m_hSearchBox != nullptr) {
+    SendMessageW(m_hSearchBox, EM_SETCUEBANNER, TRUE,
+                 reinterpret_cast<LPARAM>(L"Search keys or values..."));
+  }
+
+  RefreshThemeAndDpi(hwndView);
+  LayoutCustomBar(hContainer);
+
+  SetWindowLongPtrW(hContainer, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+
+  CUSTOM_BAR_INFO cbi{};
+  cbi.cbSize = sizeof(cbi);
+  cbi.iPos = CUSTOM_BAR_RIGHT;
+  cbi.pszTitle = L"JSON TreeView";
+  cbi.hwndClient = hContainer;
+
+  m_nBarID = Editor_CustomBarOpen(hwndView, &cbi);
+  if (m_nBarID > 0) {
+    m_hCustomBar = cbi.hwndCustomBar;
+    UpdateTreeView(hwndView);
   } else {
-    static bool classRegistered = false;
-    if (!classRegistered) {
-      WNDCLASSEXW wcx = {0};
-      wcx.cbSize = sizeof(wcx);
-      wcx.lpfnWndProc = CustomBarProc;
-      wcx.hInstance = EEGetInstanceHandle();
-      wcx.lpszClassName = L"EmJSONTreeViewContainer";
-      wcx.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1); // 使用对话框背景色
-      RegisterClassExW(&wcx);
-      classRegistered = true;
-    }
-
-    // 初始化公共控件
-    INITCOMMONCONTROLSEX icex;
-    icex.dwSize = sizeof(INITCOMMONCONTROLSEX);
-    icex.dwICC = ICC_TREEVIEW_CLASSES;
-    InitCommonControlsEx(&icex);
-
-    // 创建容器
-    HWND hContainer = CreateWindowExW(
-        0, L"EmJSONTreeViewContainer", L"",
-        WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS, 0, 0, 200,
-        400, hwndView, NULL, EEGetInstanceHandle(), NULL);
-
-    if (!hContainer)
-      return;
-
-    m_hTreeView = CreateWindowExW(
-        WS_EX_CLIENTEDGE, WC_TREEVIEWW, L"",
-        WS_CHILD | WS_VISIBLE | TVS_HASLINES | TVS_HASBUTTONS |
-            TVS_LINESATROOT | TVS_SHOWSELALWAYS | WS_HSCROLL | WS_VSCROLL,
-        0, 0, 200, 400, hContainer, (HMENU)IDC_TREE_VIEW, EEGetInstanceHandle(),
-        NULL);
-
-    m_hSearchBox = CreateWindowExW(
-        WS_EX_CLIENTEDGE, L"EDIT", L"",
-        WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL | ES_LEFT, 0, 0, 160,
-        24, hContainer, (HMENU)IDC_TXT_SEARCH, EEGetInstanceHandle(), NULL);
-
-    HWND hBtnRefresh = CreateWindowExW(
-        0, L"BUTTON", L"Refresh", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 160, 0,
-        75, 24, hContainer, (HMENU)IDC_REFRESH_BUTTON, EEGetInstanceHandle(),
-        NULL);
-
-    // 立即手动触发一次 Resize 以防 WM_SIZE 被优化略过
-    RECT rcInit;
-    GetClientRect(hContainer, &rcInit);
-    if (m_hSearchBox)
-      MoveWindow(m_hSearchBox, 0, 0, rcInit.right - 75, 24, TRUE);
-    if (hBtnRefresh)
-      MoveWindow(hBtnRefresh, rcInit.right - 75, 0, 75, 24, TRUE);
-    if (m_hTreeView)
-      MoveWindow(m_hTreeView, 0, 24, rcInit.right, rcInit.bottom - 24, TRUE);
-
-    if (m_hTreeView) {
-      // 设置现代风格主题 (Explorer 样式)
-      SetWindowTheme(m_hTreeView, L"Explorer", NULL);
-
-      // 设置界面字体
-      HFONT hFont = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
-      SendMessage(m_hTreeView, WM_SETFONT, (WPARAM)hFont, TRUE);
-      if (m_hSearchBox) {
-        SendMessage(m_hSearchBox, WM_SETFONT, (WPARAM)hFont, TRUE);
-      }
-
-      // 增加缩进量以适应高 DPI
-      TreeView_SetIndent(m_hTreeView, 20);
-    }
-
-    CUSTOM_BAR_INFO cbi = {0};
-    cbi.cbSize = sizeof(cbi);
-    cbi.iPos = CUSTOM_BAR_RIGHT;
-    cbi.pszTitle = L"JSON TreeView";
-    cbi.hwndClient = hContainer;
-
-#ifdef _WIN64
-    SetWindowLongPtrW(hContainer, GWLP_USERDATA, (LONG_PTR)this);
-#else
-    SetWindowLongW(hContainer, GWLP_USERDATA, (LONG)this);
-#endif
-
-    m_nBarID = Editor_CustomBarOpen(hwndView, &cbi);
-    if (m_nBarID > 0) {
-      m_hCustomBar = cbi.hwndCustomBar;
-      // 确保容器获得焦点或立即重绘
-      UpdateTreeView(hwndView);
-    } else {
-      DestroyWindow(hContainer);
-      m_hTreeView = NULL;
-    }
+    DestroyWindow(hContainer);
+    ResetCustomBarState();
   }
 }
 
 // --------------------------------------------------------------------------------
-// 事件处理与框架逻辑
+// Options 对话框
 // --------------------------------------------------------------------------------
 
-static INT_PTR CALLBACK OptionsDlgProc(HWND hwndDlg, UINT uMsg, WPARAM wParam,
-                                       LPARAM lParam) {
-  switch (uMsg) {
-  case WM_INITDIALOG:
-    if (g_options.eolMode == 1)
-      CheckRadioButton(hwndDlg, IDC_RDO_EOL_AUTO, IDC_RDO_EOL_UNIX,
-                       IDC_RDO_EOL_WIN);
-    else if (g_options.eolMode == 2)
-      CheckRadioButton(hwndDlg, IDC_RDO_EOL_AUTO, IDC_RDO_EOL_UNIX,
-                       IDC_RDO_EOL_UNIX);
-    else
-      CheckRadioButton(hwndDlg, IDC_RDO_EOL_AUTO, IDC_RDO_EOL_UNIX,
-                       IDC_RDO_EOL_AUTO);
+INT_PTR CALLBACK MyCFrame::OptionsDlgProc(HWND hwndDlg, UINT uMsg,
+                                          WPARAM wParam, LPARAM lParam) {
+  try {
+    MyCFrame *pFrame = reinterpret_cast<MyCFrame *>(
+        GetWindowLongPtrW(hwndDlg, GWLP_USERDATA));
 
-    CheckDlgButton(hwndDlg, IDC_CHK_MIN_KEEP_COMMENTS,
-                   g_options.minKeepComments ? BST_CHECKED : BST_UNCHECKED);
-    CheckDlgButton(hwndDlg, IDC_CHK_FORMAT_USE_SPACES,
-                   g_options.formatUseSpaces ? BST_CHECKED : BST_UNCHECKED);
-    SetDlgItemInt(hwndDlg, IDC_EDT_FORMAT_SPACES, g_options.formatSpaces,
-                  FALSE);
-    CheckDlgButton(hwndDlg, IDC_CHK_FORMAT_KEEP_INDENT,
-                   g_options.formatKeepIndent ? BST_CHECKED : BST_UNCHECKED);
-    return TRUE;
-  case WM_COMMAND:
-    if (LOWORD(wParam) == IDOK) {
-      if (IsDlgButtonChecked(hwndDlg, IDC_RDO_EOL_WIN) == BST_CHECKED)
-        g_options.eolMode = 1;
-      else if (IsDlgButtonChecked(hwndDlg, IDC_RDO_EOL_UNIX) == BST_CHECKED)
-        g_options.eolMode = 2;
-      else
-        g_options.eolMode = 0;
-
-      g_options.minKeepComments =
-          (IsDlgButtonChecked(hwndDlg, IDC_CHK_MIN_KEEP_COMMENTS) ==
-           BST_CHECKED);
-      g_options.formatUseSpaces =
-          (IsDlgButtonChecked(hwndDlg, IDC_CHK_FORMAT_USE_SPACES) ==
-           BST_CHECKED);
-      g_options.formatSpaces =
-          GetDlgItemInt(hwndDlg, IDC_EDT_FORMAT_SPACES, NULL, FALSE);
-      if (g_options.formatSpaces < 0 || g_options.formatSpaces > 32)
-        g_options.formatSpaces = 4; // safety cap
-      g_options.formatKeepIndent =
-          (IsDlgButtonChecked(hwndDlg, IDC_CHK_FORMAT_KEEP_INDENT) ==
-           BST_CHECKED);
-
-      EndDialog(hwndDlg, IDOK);
+    switch (uMsg) {
+    case WM_INITDIALOG: {
+      pFrame = reinterpret_cast<MyCFrame *>(lParam);
+      SetWindowLongPtrW(hwndDlg, GWLP_USERDATA, lParam);
+      if (pFrame != nullptr) {
+        pFrame->LoadOptions();
+        HWND host = pFrame->GetHostHwnd();
+        if (host != nullptr && IsWindow(host)) {
+          Editor_Info(host, EI_WM_INITDIALOG,
+                      reinterpret_cast<LPARAM>(hwndDlg));
+        }
+        const EmJsonOptions &opt = pFrame->m_options;
+        const int radioId = (opt.eolMode == 1)
+                                ? IDC_RDO_EOL_WIN
+                                : (opt.eolMode == 2 ? IDC_RDO_EOL_UNIX
+                                                    : IDC_RDO_EOL_AUTO);
+        CheckRadioButton(hwndDlg, IDC_RDO_EOL_AUTO, IDC_RDO_EOL_UNIX, radioId);
+        CheckDlgButton(hwndDlg, IDC_CHK_MIN_KEEP_COMMENTS,
+                       opt.minKeepComments ? BST_CHECKED : BST_UNCHECKED);
+        CheckDlgButton(hwndDlg, IDC_CHK_FORMAT_USE_SPACES,
+                       opt.formatUseSpaces ? BST_CHECKED : BST_UNCHECKED);
+        SendDlgItemMessageW(hwndDlg, IDC_EDT_FORMAT_SPACES, EM_SETLIMITTEXT, 2,
+                            0);
+        SetDlgItemInt(hwndDlg, IDC_EDT_FORMAT_SPACES, opt.formatSpaces, FALSE);
+        EnableWindow(GetDlgItem(hwndDlg, IDC_EDT_FORMAT_SPACES),
+                     opt.formatUseSpaces ? TRUE : FALSE);
+        CheckDlgButton(hwndDlg, IDC_CHK_FORMAT_KEEP_INDENT,
+                       opt.formatKeepIndent ? BST_CHECKED : BST_UNCHECKED);
+      }
       return TRUE;
-    } else if (LOWORD(wParam) == IDCANCEL) {
+    }
+    case WM_CTLCOLORDLG:
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLOREDIT:
+    case WM_CTLCOLORBTN: {
+      if (pFrame != nullptr) {
+        HWND host = pFrame->GetHostHwnd();
+        if (host != nullptr && IsWindow(host)) {
+          LRESULT res = Editor_Info(host, EI_WM_CTLCOLOR, wParam);
+          if (res != 0)
+            return res;
+        }
+      }
+      break;
+    }
+    case WM_COMMAND: {
+      if (LOWORD(wParam) == IDC_CHK_FORMAT_USE_SPACES) {
+        const bool checked =
+            (IsDlgButtonChecked(hwndDlg, IDC_CHK_FORMAT_USE_SPACES) ==
+             BST_CHECKED);
+        EnableWindow(GetDlgItem(hwndDlg, IDC_EDT_FORMAT_SPACES),
+                     checked ? TRUE : FALSE);
+        return TRUE;
+      }
+      if (LOWORD(wParam) == IDOK && pFrame != nullptr) {
+        BOOL translated = FALSE;
+        const UINT spaces =
+            GetDlgItemInt(hwndDlg, IDC_EDT_FORMAT_SPACES, &translated, FALSE);
+        const bool useSpaces =
+            (IsDlgButtonChecked(hwndDlg, IDC_CHK_FORMAT_USE_SPACES) ==
+             BST_CHECKED);
+        if (useSpaces && (!translated || spaces < 1 || spaces > 16)) {
+          MessageBoxW(hwndDlg,
+                      L"Indent spaces must be an integer between 1 and 16.",
+                      L"JSTool Options", MB_OK | MB_ICONWARNING);
+          SetFocus(GetDlgItem(hwndDlg, IDC_EDT_FORMAT_SPACES));
+          return TRUE;
+        }
+
+        if (IsDlgButtonChecked(hwndDlg, IDC_RDO_EOL_WIN) == BST_CHECKED)
+          pFrame->m_options.eolMode = 1;
+        else if (IsDlgButtonChecked(hwndDlg, IDC_RDO_EOL_UNIX) == BST_CHECKED)
+          pFrame->m_options.eolMode = 2;
+        else
+          pFrame->m_options.eolMode = 0;
+
+        pFrame->m_options.minKeepComments =
+            (IsDlgButtonChecked(hwndDlg, IDC_CHK_MIN_KEEP_COMMENTS) ==
+             BST_CHECKED);
+        pFrame->m_options.formatUseSpaces = useSpaces;
+        if (useSpaces)
+          pFrame->m_options.formatSpaces = static_cast<int>(spaces);
+        pFrame->m_options.formatKeepIndent =
+            (IsDlgButtonChecked(hwndDlg, IDC_CHK_FORMAT_KEEP_INDENT) ==
+             BST_CHECKED);
+
+        pFrame->SaveOptions();
+        EndDialog(hwndDlg, IDOK);
+        return TRUE;
+      }
+      if (LOWORD(wParam) == IDCANCEL) {
+        EndDialog(hwndDlg, IDCANCEL);
+        return TRUE;
+      }
+      break;
+    }
+    case WM_CLOSE:
       EndDialog(hwndDlg, IDCANCEL);
       return TRUE;
     }
-    break;
-  case WM_CLOSE:
-    EndDialog(hwndDlg, IDCANCEL);
-    return TRUE;
+  } catch (...) {
+    return FALSE;
   }
   return FALSE;
 }
 
-void MyCFrame::OnCommand(HWND hwndView) {
-  HMENU hMenu = CreatePopupMenu();
-  AppendMenuW(hMenu, MF_STRING, IDM_JSON_FORMAT, L"JSFormat");
-  AppendMenuW(hMenu, MF_STRING, IDM_JSON_SORT, L"JSSort");
-  AppendMenuW(hMenu, MF_STRING, IDM_JSON_MINIFY, L"JSMin");
-  AppendMenuW(hMenu, MF_STRING, IDM_JSON_TREE, L"JSON TreeView");
-  AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
+bool MyCFrame::ShowOptionsDialog(HWND hwndParent) {
+  return DialogBoxParamW(EEGetInstanceHandle(), MAKEINTRESOURCEW(IDD_OPTIONS),
+                         hwndParent, OptionsDlgProc,
+                         reinterpret_cast<LPARAM>(this)) == IDOK;
+}
 
-  // Mime Tools Submenu
-  HMENU hMimeMenu = CreatePopupMenu();
-  AppendMenuW(hMimeMenu, MF_STRING, IDM_B64_ENCODE, L"Base64 Encode");
-  AppendMenuW(hMimeMenu, MF_STRING, IDM_B64_DECODE, L"Base64 Decode");
-  AppendMenuW(hMimeMenu, MF_SEPARATOR, 0, NULL);
-  AppendMenuW(hMimeMenu, MF_STRING, IDM_URL_ENCODE, L"URL Encode");
-  AppendMenuW(hMimeMenu, MF_STRING, IDM_URL_DECODE, L"URL Decode");
-  AppendMenuW(hMimeMenu, MF_SEPARATOR, 0, NULL);
-  AppendMenuW(hMimeMenu, MF_STRING, IDM_HEX_ENCODE, L"Hex Encode");
-  AppendMenuW(hMimeMenu, MF_STRING, IDM_HEX_DECODE, L"Hex Decode");
-  AppendMenuW(hMimeMenu, MF_SEPARATOR, 0, NULL);
-  AppendMenuW(hMimeMenu, MF_STRING, IDM_HTML_ENCODE, L"HTML Encode");
-  AppendMenuW(hMimeMenu, MF_STRING, IDM_HTML_DECODE, L"HTML Decode");
-  AppendMenuW(hMimeMenu, MF_SEPARATOR, 0, NULL);
-  AppendMenuW(hMimeMenu, MF_STRING, IDM_QP_ENCODE, L"QP Encode");
-  AppendMenuW(hMimeMenu, MF_STRING, IDM_QP_DECODE, L"QP Decode");
-  AppendMenuW(hMimeMenu, MF_SEPARATOR, 0, NULL);
-  AppendMenuW(hMimeMenu, MF_STRING, IDM_SAML_DECODE, L"SAML Decode");
-  AppendMenuW(hMimeMenu, MF_SEPARATOR, 0, NULL);
-  AppendMenuW(hMimeMenu, MF_STRING, IDM_TIMESTAMP, L"Timestamp / Date");
+BOOL MyCFrame::SetProperties(HWND hwnd) {
+  // Note: hwnd here is the Plug-ins Settings dialog, NOT an editor view.
+  // Never overwrite m_hWndLastView with it.
+  return ShowOptionsDialog(hwnd) ? TRUE : FALSE;
+}
+
+// --------------------------------------------------------------------------------
+// 菜单与事件处理
+// --------------------------------------------------------------------------------
+
+void MyCFrame::OnCommand(HWND hwndView) {
+  LoadOptions();
+  m_hWndLastView = hwndView;
+  SyncHostThemeAndDpi(hwndView);
+
+  auto setIcon = [this](HMENU hTarget, UINT idOrPos, UINT lightId, UINT darkId,
+                        bool byPos = false) {
+    HBITMAP hBmp = GetMenuIcon(lightId, darkId);
+    if (hBmp == nullptr)
+      return;
+    MENUITEMINFOW mii{};
+    mii.cbSize = sizeof(mii);
+    mii.fMask = MIIM_BITMAP;
+    mii.hbmpItem = hBmp;
+    SetMenuItemInfoW(hTarget, idOrPos, byPos ? TRUE : FALSE, &mii);
+  };
+
+  HMENU hMenu = CreatePopupMenu();
+  AppendMenuW(hMenu, MF_STRING, IDM_JSON_FORMAT, L"JS&Format");
+  AppendMenuW(hMenu, MF_STRING, IDM_JSON_SORT, L"JS&Sort");
+  AppendMenuW(hMenu, MF_STRING, IDM_JSON_MINIFY, L"JS&Min");
+
+  const bool treeOpen = (m_hCustomBar != nullptr && IsWindow(m_hCustomBar));
+  AppendMenuW(hMenu, MF_STRING | (treeOpen ? MF_CHECKED : MF_UNCHECKED),
+              IDM_JSON_TREE, L"JSON &TreeView");
+  AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+
+  AppendMenuW(hMenu, MF_STRING, IDM_TIMESTAMP, L"Timestamp / &Date");
+  AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
 
   // Hash Submenu
   HMENU hHashMenu = CreatePopupMenu();
-  AppendMenuW(hHashMenu, MF_STRING, IDM_MD5, L"MD5");
-  AppendMenuW(hHashMenu, MF_STRING, IDM_SHA1, L"SHA-1");
-  AppendMenuW(hHashMenu, MF_STRING, IDM_SHA256, L"SHA-256");
-  AppendMenuW(hHashMenu, MF_STRING, IDM_SHA512, L"SHA-512");
-  AppendMenuW(hMenu, MF_POPUP, (UINT_PTR)hHashMenu, L"Hash");
-  AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
+  AppendMenuW(hHashMenu, MF_STRING, IDM_MD5, L"&MD5");
+  AppendMenuW(hHashMenu, MF_STRING, IDM_SHA1, L"SHA-&1");
+  AppendMenuW(hHashMenu, MF_STRING, IDM_SHA256, L"SHA-&256");
+  AppendMenuW(hHashMenu, MF_STRING, IDM_SHA512, L"SHA-&512");
+  const UINT hashPos = static_cast<UINT>(GetMenuItemCount(hMenu));
+  AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(hHashMenu), L"&Hash");
+  AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
 
-  AppendMenuW(hMenu, MF_POPUP, (UINT_PTR)hMimeMenu, L"Mime Tools");
-  AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
+  // Mime Tools Submenu
+  HMENU hMimeMenu = CreatePopupMenu();
+  AppendMenuW(hMimeMenu, MF_STRING, IDM_B64_ENCODE, L"Base64 &Encode");
+  AppendMenuW(hMimeMenu, MF_STRING, IDM_B64_DECODE, L"Base64 &Decode");
+  AppendMenuW(hMimeMenu, MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(hMimeMenu, MF_STRING, IDM_URL_ENCODE, L"&URL Encode");
+  AppendMenuW(hMimeMenu, MF_STRING, IDM_URL_DECODE, L"URL De&code");
+  AppendMenuW(hMimeMenu, MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(hMimeMenu, MF_STRING, IDM_HEX_ENCODE, L"&Hex Encode");
+  AppendMenuW(hMimeMenu, MF_STRING, IDM_HEX_DECODE, L"Hex Dec&ode");
+  AppendMenuW(hMimeMenu, MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(hMimeMenu, MF_STRING, IDM_HTML_ENCODE, L"HT&ML Encode");
+  AppendMenuW(hMimeMenu, MF_STRING, IDM_HTML_DECODE, L"HTML Deco&de");
+  AppendMenuW(hMimeMenu, MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(hMimeMenu, MF_STRING, IDM_QP_ENCODE, L"&QP Encode");
+  AppendMenuW(hMimeMenu, MF_STRING, IDM_QP_DECODE, L"QP Decod&e");
+  AppendMenuW(hMimeMenu, MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(hMimeMenu, MF_STRING, IDM_SAML_DECODE, L"&SAML Decode");
+  const UINT mimePos = static_cast<UINT>(GetMenuItemCount(hMenu));
+  AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(hMimeMenu),
+              L"Mi&me Tools");
+  AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
 
-  AppendMenuW(hMenu, MF_STRING, IDM_OPTIONS, L"Options");
+  AppendMenuW(hMenu, MF_STRING, IDM_OPTIONS, L"&Options...");
 
-  HBITMAP hBmpFormat =
-      LoadBitmapW(EEGetInstanceHandle(), MAKEINTRESOURCEW(IDB_MENU_FORMAT));
-  HBITMAP hBmpSort =
-      LoadBitmapW(EEGetInstanceHandle(), MAKEINTRESOURCEW(IDB_MENU_SORT));
-  HBITMAP hBmpMin =
-      LoadBitmapW(EEGetInstanceHandle(), MAKEINTRESOURCEW(IDB_MENU_MINIFY));
-  HBITMAP hBmpTree =
-      LoadBitmapW(EEGetInstanceHandle(), MAKEINTRESOURCEW(IDB_MENU_TREE));
-  HBITMAP hBmpOptions =
-      LoadBitmapW(EEGetInstanceHandle(), MAKEINTRESOURCEW(IDB_MENU_OPTIONS));
-  HBITMAP hBmpHtml =
-      LoadBitmapW(EEGetInstanceHandle(), MAKEINTRESOURCEW(IDB_MENU_HTML));
-  HBITMAP hBmpHash =
-      LoadBitmapW(EEGetInstanceHandle(), MAKEINTRESOURCEW(IDB_MENU_HASH));
-  HBITMAP hBmpTime =
-      LoadBitmapW(EEGetInstanceHandle(), MAKEINTRESOURCEW(IDB_MENU_TIME));
-  HBITMAP hBmpB64 =
-      LoadBitmapW(EEGetInstanceHandle(), MAKEINTRESOURCEW(IDB_MENU_B64));
-  HBITMAP hBmpUrl =
-      LoadBitmapW(EEGetInstanceHandle(), MAKEINTRESOURCEW(IDB_MENU_URL));
-  HBITMAP hBmpHex =
-      LoadBitmapW(EEGetInstanceHandle(), MAKEINTRESOURCEW(IDB_MENU_HEX));
-  HBITMAP hBmpQP =
-      LoadBitmapW(EEGetInstanceHandle(), MAKEINTRESOURCEW(IDB_MENU_QP));
-  HBITMAP hBmpSaml =
-      LoadBitmapW(EEGetInstanceHandle(), MAKEINTRESOURCEW(IDB_MENU_SAML));
+  setIcon(hMenu, IDM_JSON_FORMAT, IDI_MENU_FORMAT_LIGHT, IDI_MENU_FORMAT_DARK);
+  setIcon(hMenu, IDM_JSON_SORT, IDI_MENU_SORT_LIGHT, IDI_MENU_SORT_DARK);
+  setIcon(hMenu, IDM_JSON_MINIFY, IDI_MENU_MIN_LIGHT, IDI_MENU_MIN_DARK);
+  setIcon(hMenu, IDM_JSON_TREE, IDI_MENU_TREE_LIGHT, IDI_MENU_TREE_DARK);
+  setIcon(hMenu, IDM_TIMESTAMP, IDI_MENU_TIME_LIGHT, IDI_MENU_TIME_DARK);
+  setIcon(hMenu, hashPos, IDI_MENU_HASH_LIGHT, IDI_MENU_HASH_DARK, true);
+  setIcon(hMenu, mimePos, IDI_MENU_MIME_LIGHT, IDI_MENU_MIME_DARK, true);
+  setIcon(hMenu, IDM_OPTIONS, IDI_MENU_OPTIONS_LIGHT, IDI_MENU_OPTIONS_DARK);
 
-  // 辅助函数：为菜单项设置图标 (支持命令和子菜单)
-  auto SetIcon = [](HMENU hTargetMenu, UINT_PTR idOrSubmenu, HBITMAP hBmp, bool byPos = false) {
-    MENUITEMINFOW mii = {sizeof(mii)};
-    mii.fMask = MIIM_BITMAP;
-    mii.hbmpItem = hBmp;
-    SetMenuItemInfoW(hTargetMenu, (UINT)idOrSubmenu, byPos ? TRUE : FALSE, &mii);
-  };
+  setIcon(hMimeMenu, IDM_B64_ENCODE, IDI_MENU_B64_ENC_LIGHT, IDI_MENU_B64_ENC_DARK);
+  setIcon(hMimeMenu, IDM_B64_DECODE, IDI_MENU_B64_DEC_LIGHT, IDI_MENU_B64_DEC_DARK);
+  setIcon(hMimeMenu, IDM_URL_ENCODE, IDI_MENU_URL_ENC_LIGHT, IDI_MENU_URL_ENC_DARK);
+  setIcon(hMimeMenu, IDM_URL_DECODE, IDI_MENU_URL_DEC_LIGHT, IDI_MENU_URL_DEC_DARK);
+  setIcon(hMimeMenu, IDM_HEX_ENCODE, IDI_MENU_HEX_ENC_LIGHT, IDI_MENU_HEX_ENC_DARK);
+  setIcon(hMimeMenu, IDM_HEX_DECODE, IDI_MENU_HEX_DEC_LIGHT, IDI_MENU_HEX_DEC_DARK);
+  setIcon(hMimeMenu, IDM_HTML_ENCODE, IDI_MENU_HTML_ENC_LIGHT, IDI_MENU_HTML_ENC_DARK);
+  setIcon(hMimeMenu, IDM_HTML_DECODE, IDI_MENU_HTML_DEC_LIGHT, IDI_MENU_HTML_DEC_DARK);
+  setIcon(hMimeMenu, IDM_QP_ENCODE, IDI_MENU_QP_ENC_LIGHT, IDI_MENU_QP_ENC_DARK);
+  setIcon(hMimeMenu, IDM_QP_DECODE, IDI_MENU_QP_DEC_LIGHT, IDI_MENU_QP_DEC_DARK);
+  setIcon(hMimeMenu, IDM_SAML_DECODE, IDI_MENU_SAML_DEC_LIGHT, IDI_MENU_SAML_DEC_DARK);
 
-  // 主菜单图标
-  SetIcon(hMenu, IDM_JSON_FORMAT, hBmpFormat);
-  SetIcon(hMenu, IDM_JSON_SORT, hBmpSort);
-  SetIcon(hMenu, IDM_JSON_MINIFY, hBmpMin);
-  SetIcon(hMenu, IDM_JSON_TREE, hBmpTree);
+  setIcon(hHashMenu, IDM_MD5, IDI_MENU_HASH_MD5_LIGHT, IDI_MENU_HASH_MD5_DARK);
+  setIcon(hHashMenu, IDM_SHA1, IDI_MENU_HASH_SHA1_LIGHT, IDI_MENU_HASH_SHA1_DARK);
+  setIcon(hHashMenu, IDM_SHA256, IDI_MENU_HASH_SHA256_LIGHT, IDI_MENU_HASH_SHA256_DARK);
+  setIcon(hHashMenu, IDM_SHA512, IDI_MENU_HASH_SHA512_LIGHT, IDI_MENU_HASH_SHA512_DARK);
 
-  // Hash 根项 (hMenu 中的第 5 项，索引从 0 开始)
-  SetIcon(hMenu, 5, hBmpHash, true);
-
-  // Mime Tools 根项 (hMenu 中的第 7 项)
-  SetIcon(hMenu, 7, hBmpHtml, true);
-
-  SetIcon(hMenu, IDM_OPTIONS, hBmpOptions);
-
-  // Mime Tools 子项
-  SetIcon(hMimeMenu, IDM_B64_ENCODE, hBmpB64);
-  SetIcon(hMimeMenu, IDM_B64_DECODE, hBmpB64);
-  SetIcon(hMimeMenu, IDM_URL_ENCODE, hBmpUrl);
-  SetIcon(hMimeMenu, IDM_URL_DECODE, hBmpUrl);
-  SetIcon(hMimeMenu, IDM_HEX_ENCODE, hBmpHex);
-  SetIcon(hMimeMenu, IDM_HEX_DECODE, hBmpHex);
-  SetIcon(hMimeMenu, IDM_HTML_ENCODE, hBmpHtml);
-  SetIcon(hMimeMenu, IDM_HTML_DECODE, hBmpHtml);
-  SetIcon(hMimeMenu, IDM_QP_ENCODE, hBmpQP);
-  SetIcon(hMimeMenu, IDM_QP_DECODE, hBmpQP);
-  SetIcon(hMimeMenu, IDM_SAML_DECODE, hBmpSaml);
-  SetIcon(hMimeMenu, IDM_TIMESTAMP, hBmpTime);
-
-  // Hash 子项 (Hash 现在直接挂在主菜单下)
-  SetIcon(hHashMenu, IDM_MD5, hBmpHash);
-  SetIcon(hHashMenu, IDM_SHA1, hBmpHash);
-  SetIcon(hHashMenu, IDM_SHA256, hBmpHash);
-  SetIcon(hHashMenu, IDM_SHA512, hBmpHash);
-
-  POINT pt;
+  POINT pt{};
   GetCursorPos(&pt);
-  int selId =
-      TrackPopupMenu(hMenu, TPM_LEFTALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
-                     pt.x, pt.y, 0, hwndView, NULL);
+
+  HWND hwndRoot = (hwndView != nullptr && IsWindow(hwndView))
+                      ? GetAncestor(hwndView, GA_ROOT)
+                      : nullptr;
+  RECT rcRoot{};
+  const bool hasRootRect =
+      (hwndRoot != nullptr && GetWindowRect(hwndRoot, &rcRoot) != FALSE);
+  RECT rcView{};
+  const bool hasViewRect = (hwndView != nullptr && IsWindow(hwndView) &&
+                            GetWindowRect(hwndView, &rcView) != FALSE);
+
+  // If invoked by clicking a toolbar button inside the host frame, anchor
+  // directly below that button (standard drop-down menu UX).
+  bool hasToolbarBtn = false;
+  RECT rcBtn{};
+  HWND hUnder = WindowFromPoint(pt);
+  if (hUnder != nullptr && hwndRoot != nullptr &&
+      GetAncestor(hUnder, GA_ROOT) == hwndRoot) {
+    wchar_t cls[64]{};
+    if (GetClassNameW(hUnder, cls, static_cast<int>(_countof(cls))) > 0 &&
+        lstrcmpiW(cls, L"ToolbarWindow32") == 0) {
+      POINT ptClient = pt;
+      ScreenToClient(hUnder, &ptClient);
+      const LRESULT hit =
+          SendMessageW(hUnder, TB_HITTEST, 0, reinterpret_cast<LPARAM>(&ptClient));
+      if (hit >= 0 &&
+          SendMessageW(hUnder, TB_GETITEMRECT, static_cast<WPARAM>(hit),
+                       reinterpret_cast<LPARAM>(&rcBtn)) != FALSE) {
+        MapWindowPoints(hUnder, nullptr, reinterpret_cast<LPPOINT>(&rcBtn), 2);
+        hasToolbarBtn = true;
+      }
+    }
+  }
+
+  const IconUtils::PopupAnchor anchor = IconUtils::ResolvePopupMenuAnchor(
+      pt.x, pt.y, hasToolbarBtn,
+      {rcBtn.left, rcBtn.top, rcBtn.right, rcBtn.bottom}, hasRootRect,
+      {rcRoot.left, rcRoot.top, rcRoot.right, rcRoot.bottom}, hasViewRect,
+      {rcView.left, rcView.top, rcView.right, rcView.bottom}, ScaleDpi(24));
+
+  TPMPARAMS tpm{};
+  tpm.cbSize = sizeof(tpm);
+  tpm.rcExclude = rcBtn;
+
+  SetForegroundWindow(hwndView);
+  const int selId = TrackPopupMenuEx(
+      hMenu,
+      TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD |
+          TPM_VERTICAL,
+      anchor.x, anchor.y, hwndView, anchor.use_exclude_rect ? &tpm : nullptr);
   DestroyMenu(hMenu);
 
-  if (hBmpFormat)
-    DeleteObject(hBmpFormat);
-  if (hBmpSort)
-    DeleteObject(hBmpSort);
-  if (hBmpMin)
-    DeleteObject(hBmpMin);
-  if (hBmpTree)
-    DeleteObject(hBmpTree);
-  if (hBmpOptions)
-    DeleteObject(hBmpOptions);
-  if (hBmpHtml)
-    DeleteObject(hBmpHtml);
-  if (hBmpHash)
-    DeleteObject(hBmpHash);
-  if (hBmpTime)
-    DeleteObject(hBmpTime);
-  if (hBmpB64)
-    DeleteObject(hBmpB64);
-  if (hBmpUrl)
-    DeleteObject(hBmpUrl);
-  if (hBmpHex)
-    DeleteObject(hBmpHex);
-  if (hBmpQP)
-    DeleteObject(hBmpQP);
-  if (hBmpSaml)
-    DeleteObject(hBmpSaml);
-
-  if (selId == IDM_JSON_TREE)
+  switch (selId) {
+  case IDM_JSON_TREE:
     ToggleTreeView(hwndView);
-  else if (selId == IDM_OPTIONS)
-    DialogBoxParamW(EEGetInstanceHandle(), MAKEINTRESOURCEW(IDD_OPTIONS),
-                    hwndView, OptionsDlgProc, 0);
-  else if (selId == IDM_B64_ENCODE)
+    break;
+  case IDM_OPTIONS:
+    ShowOptionsDialog(hwndView);
+    break;
+  case IDM_B64_ENCODE:
     MimeTools::EncodeBase64(hwndView);
-  else if (selId == IDM_B64_DECODE)
+    break;
+  case IDM_B64_DECODE:
     MimeTools::DecodeBase64(hwndView);
-  else if (selId == IDM_URL_ENCODE)
+    break;
+  case IDM_URL_ENCODE:
     MimeTools::EncodeUrl(hwndView);
-  else if (selId == IDM_URL_DECODE)
+    break;
+  case IDM_URL_DECODE:
     MimeTools::DecodeUrl(hwndView);
-  else if (selId == IDM_HEX_ENCODE)
+    break;
+  case IDM_HEX_ENCODE:
     MimeTools::EncodeHex(hwndView);
-  else if (selId == IDM_HEX_DECODE)
+    break;
+  case IDM_HEX_DECODE:
     MimeTools::DecodeHex(hwndView);
-  else if (selId == IDM_SAML_DECODE)
+    break;
+  case IDM_SAML_DECODE:
     MimeTools::DecodeSaml(hwndView);
-  else if (selId == IDM_HTML_ENCODE)
+    break;
+  case IDM_HTML_ENCODE:
     MimeTools::EncodeHtml(hwndView);
-  else if (selId == IDM_HTML_DECODE)
+    break;
+  case IDM_HTML_DECODE:
     MimeTools::DecodeHtml(hwndView);
-  else if (selId == IDM_QP_ENCODE)
+    break;
+  case IDM_QP_ENCODE:
     MimeTools::EncodeQP(hwndView);
-  else if (selId == IDM_QP_DECODE)
+    break;
+  case IDM_QP_DECODE:
     MimeTools::DecodeQP(hwndView);
-  else if (selId == IDM_MD5)
+    break;
+  case IDM_MD5:
     MimeTools::HashMD5(hwndView);
-  else if (selId == IDM_SHA1)
+    break;
+  case IDM_SHA1:
     MimeTools::HashSHA1(hwndView);
-  else if (selId == IDM_SHA256)
+    break;
+  case IDM_SHA256:
     MimeTools::HashSHA256(hwndView);
-  else if (selId == IDM_SHA512)
+    break;
+  case IDM_SHA512:
     MimeTools::HashSHA512(hwndView);
-  else if (selId == IDM_TIMESTAMP)
+    break;
+  case IDM_TIMESTAMP:
     MimeTools::ConvertTimestamp(hwndView);
-  else if (selId > 0)
+    break;
+  case IDM_JSON_FORMAT:
+  case IDM_JSON_SORT:
+  case IDM_JSON_MINIFY:
     ProcessJson(hwndView, selId);
+    break;
+  default:
+    break;
+  }
 }
 
 void MyCFrame::OnEvents(HWND hwndView, UINT nEvent, LPARAM lParam) {
-  // 不再自动重新解析大型 JSON 导致卡顿
-  // 更新行为现在归属于手动点击 "Refresh" 按钮或再点击一次 "JSON TreeView" 菜单
+  if (nEvent & EVENT_CREATE_FRAME) {
+    LoadOptions();
+  } else if (nEvent & EVENT_CUSTOM_BAR_CLOSED) {
+    const CUSTOM_BAR_CLOSE_INFO *pInfo =
+        reinterpret_cast<const CUSTOM_BAR_CLOSE_INFO *>(lParam);
+    if (pInfo != nullptr && pInfo->nID == m_nBarID) {
+      ResetCustomBarState();
+    }
+  } else if (nEvent & EVENT_DOC_SEL_CHANGED) {
+    m_hWndLastView = hwndView;
+    if (m_hCustomBar != nullptr && IsWindow(m_hCustomBar)) {
+      SetSearchStatusText(L"Outdated");
+    }
+  } else if (nEvent & EVENT_UI_CHANGED) {
+    SyncHostThemeAndDpi(hwndView);
+    if (m_hCustomBar != nullptr && IsWindow(m_hCustomBar)) {
+      RefreshThemeAndDpi(hwndView);
+      if (m_hTreeView != nullptr) {
+        HWND hContainer = GetParent(m_hTreeView);
+        if (hContainer != nullptr) {
+          LayoutCustomBar(hContainer);
+          InvalidateRect(hContainer, nullptr, TRUE);
+        }
+      }
+    }
+  } else if (nEvent & EVENT_CLOSE_FRAME) {
+    CleanupResources();
+  }
 }
 
 LRESULT CALLBACK MyCFrame::CustomBarProc(HWND hwnd, UINT uMsg, WPARAM wParam,
                                          LPARAM lParam) {
-#ifdef _WIN64
-  MyCFrame *pFrame = (MyCFrame *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
-#else
-  MyCFrame *pFrame = (MyCFrame *)GetWindowLongW(hwnd, GWLP_USERDATA);
-#endif
+  try {
+    MyCFrame *pFrame =
+        reinterpret_cast<MyCFrame *>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
 
-  switch (uMsg) {
-
-  case WM_COMMAND: {
-    if (LOWORD(wParam) == IDC_REFRESH_BUTTON) {
-      if (pFrame && pFrame->m_hWndLastView) {
-        pFrame->UpdateTreeView(pFrame->m_hWndLastView);
+    switch (uMsg) {
+    case WM_COMMAND: {
+      if (LOWORD(wParam) == IDC_REFRESH_BUTTON) {
+        if (pFrame != nullptr && pFrame->m_hWndLastView != nullptr &&
+            IsWindow(pFrame->m_hWndLastView)) {
+          pFrame->UpdateTreeView(pFrame->m_hWndLastView);
+        }
+        return 0;
+      }
+      if (LOWORD(wParam) == IDC_TXT_SEARCH && HIWORD(wParam) == EN_CHANGE) {
+        SetTimer(hwnd, kSearchDebounceTimerId, kSearchDebounceMs, nullptr);
+        return 0;
+      }
+      break;
+    }
+    case WM_TIMER: {
+      if (wParam == kSearchDebounceTimerId) {
+        KillTimer(hwnd, kSearchDebounceTimerId);
+        if (pFrame != nullptr) {
+          pFrame->ExecuteSearch(true, false, true);
+        }
+        return 0;
+      }
+      break;
+    }
+    case WM_THEMECHANGED: {
+      if (pFrame != nullptr) {
+        HWND host = pFrame->GetHostHwnd();
+        if (host != nullptr && IsWindow(host)) {
+          Editor_Info(host, EI_WM_THEMECHANGED,
+                      reinterpret_cast<LPARAM>(hwnd));
+        }
+        pFrame->RefreshThemeAndDpi(host);
+        InvalidateRect(hwnd, nullptr, TRUE);
       }
       return 0;
     }
-
-    // 监听搜索框变更 (EN_CHANGE) 或回车/按钮点击
-    if (LOWORD(wParam) == IDC_TXT_SEARCH &&
-        (HIWORD(wParam) == EN_CHANGE || HIWORD(wParam) == 1)) {
-      HWND hSearch = (HWND)lParam;
-      wchar_t text[256];
-      GetWindowTextW(hSearch, text, 256);
-      HWND hTree = GetDlgItem(hwnd, IDC_TREE_VIEW);
-      if (text[0] != L'\0') {
-        if (pFrame && !pFrame->m_jsonDoc.is_null()) {
-          std::wstring query = text;
-          for (auto &c : query)
-            c = towlower(c);
-
-          std::vector<std::string> path;
-          if (DoSearchJson(&pFrame->m_jsonDoc, "", query, path, "")) {
-            HTREEITEM hItem = TreeView_GetRoot(hTree);
-            for (size_t i = 1; i < path.size(); ++i) {
-              TreeView_Expand(hTree, hItem, TVE_EXPAND);
-              HTREEITEM hChild = TreeView_GetChild(hTree, hItem);
-              HTREEITEM hNext = NULL;
-              while (hChild) {
-                TVITEMW tvi = {0};
-                tvi.hItem = hChild;
-                tvi.mask = TVIF_PARAM;
-                if (TreeView_GetItem(hTree, &tvi)) {
-                  JsonNodeData *pItemData = (JsonNodeData *)tvi.lParam;
-                  if (pItemData && pItemData->path == path[i]) {
-                    hNext = hChild;
-                    break;
-                  }
-                }
-                hChild = TreeView_GetNextSibling(hTree, hChild);
-              }
-              if (hNext) {
-                hItem = hNext;
-              } else {
-                break;
-              }
-            }
-            if (hItem) {
-              TreeView_SelectSetFirstVisible(hTree, hItem);
-              TreeView_SelectItem(hTree, hItem);
-            }
-          }
-        }
+    case WM_DPICHANGED: {
+      if (pFrame != nullptr) {
+        pFrame->RefreshThemeAndDpi(pFrame->GetHostHwnd());
+        pFrame->LayoutCustomBar(hwnd);
+        InvalidateRect(hwnd, nullptr, TRUE);
       }
+      return 0;
     }
-    break;
-  }
-  case WM_ERASEBKGND: {
-    // 处理容器背景刷新，防止拖动时残影
-    HDC hdc = (HDC)wParam;
-    RECT rc;
-    GetClientRect(hwnd, &rc);
-    FillRect(hdc, &rc, (HBRUSH)(COLOR_BTNFACE + 1));
-    return 1;
-  }
-  case WM_SIZE: {
-    HWND hTree = GetDlgItem(hwnd, IDC_TREE_VIEW);
-    HWND hSearch = GetDlgItem(hwnd, IDC_TXT_SEARCH);
-    HWND hBtn = GetDlgItem(hwnd, IDC_REFRESH_BUTTON);
-    if (hTree && hSearch && hBtn) {
-      RECT rc;
+    case WM_ERASEBKGND: {
+      HDC hdc = reinterpret_cast<HDC>(wParam);
+      RECT rc{};
       GetClientRect(hwnd, &rc);
-      MoveWindow(hSearch, 0, 0, rc.right - 75, 24, TRUE);
-      MoveWindow(hBtn, rc.right - 75, 0, 75, 24, TRUE);
-      MoveWindow(hTree, 0, 24, rc.right, rc.bottom - 24, TRUE);
-    } else if (hTree) {
-      RECT rc;
-      GetClientRect(hwnd, &rc);
-      MoveWindow(hTree, 0, 0, rc.right, rc.bottom, TRUE);
+      if (pFrame != nullptr && pFrame->m_hBarBrush != nullptr) {
+        FillRect(hdc, &rc, pFrame->m_hBarBrush);
+      } else {
+        FillRect(hdc, &rc, reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1));
+      }
+      return 1;
     }
-    return 0;
-  }
-  case WM_SHOWWINDOW: {
-    // 取消主动刷新，让事件系统负责
-    break;
-  }
-  case WM_NOTIFY: {
-    LPNMHDR lpnmhdr = (LPNMHDR)lParam;
-    if (lpnmhdr->idFrom == IDC_TREE_VIEW) {
-      if (lpnmhdr->code == TVN_ITEMEXPANDINGW) {
-        LPNMTREEVIEWW pnmtv = (LPNMTREEVIEWW)lParam;
-        if (pnmtv->action == TVE_EXPAND) {
-          HTREEITEM hItem = pnmtv->itemNew.hItem;
-          HWND hTree = lpnmhdr->hwndFrom;
-          // 懒加载展开
-          if (!TreeView_GetChild(hTree, hItem)) {
-            TVITEMW tvi = {0};
-            tvi.hItem = hItem;
-            tvi.mask = TVIF_PARAM;
-            TreeView_GetItem(hTree, &tvi);
-            JsonNodeData *pData = (JsonNodeData *)tvi.lParam;
-            if (pFrame && pData) {
-              try {
-                // 通过路径安全获取节点引用
-                const json &val =
-                    pFrame->m_jsonDoc.at(json::json_pointer(pData->path));
-
-                SendMessage(hTree, WM_SETREDRAW, FALSE, 0);
-                if (val.is_object()) {
-                  for (auto &el : val.items()) {
-                    InsertJsonNode(hTree, hItem, el.key(), el.value(),
-                                   pData->path);
-                  }
-                } else if (val.is_array()) {
-                  for (size_t i = 0; i < val.size(); ++i) {
-                    char idx[32];
-                    sprintf_s(idx, "[%zu]", i);
-                    InsertJsonNode(hTree, hItem, idx, val[i], pData->path);
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLOREDIT: {
+      if (pFrame != nullptr && pFrame->m_hBarBrush != nullptr) {
+        HDC hdc = reinterpret_cast<HDC>(wParam);
+        SetTextColor(hdc, pFrame->m_crBarText);
+        SetBkColor(hdc, pFrame->m_crBarBack);
+        return reinterpret_cast<LRESULT>(pFrame->m_hBarBrush);
+      }
+      break;
+    }
+    case WM_SIZE: {
+      if (pFrame != nullptr) {
+        pFrame->LayoutCustomBar(hwnd);
+      }
+      return 0;
+    }
+    case WM_CONTEXTMENU: {
+      if (pFrame != nullptr &&
+          reinterpret_cast<HWND>(wParam) == pFrame->m_hTreeView) {
+        POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        if (pt.x == -1 && pt.y == -1) {
+          HTREEITEM hSel = TreeView_GetSelection(pFrame->m_hTreeView);
+          RECT rcItem{};
+          if (hSel != nullptr &&
+              TreeView_GetItemRect(pFrame->m_hTreeView, hSel, &rcItem, TRUE)) {
+            pt.x = rcItem.left;
+            pt.y = rcItem.bottom;
+          } else {
+            pt.x = 0;
+            pt.y = 0;
+          }
+          ClientToScreen(pFrame->m_hTreeView, &pt);
+        }
+        pFrame->ShowTreeContextMenu(pFrame->m_hTreeView, pt);
+        return 0;
+      }
+      break;
+    }
+    case WM_NOTIFY: {
+      LPNMHDR lpnmhdr = reinterpret_cast<LPNMHDR>(lParam);
+      if (lpnmhdr != nullptr && lpnmhdr->idFrom == IDC_TREE_VIEW) {
+        if (lpnmhdr->code == TVN_ITEMEXPANDINGW) {
+          LPNMTREEVIEWW pnmtv = reinterpret_cast<LPNMTREEVIEWW>(lParam);
+          if (pnmtv->action == TVE_EXPAND && pFrame != nullptr) {
+            HTREEITEM hItem = pnmtv->itemNew.hItem;
+            HWND hTree = lpnmhdr->hwndFrom;
+            if (TreeView_GetChild(hTree, hItem) == nullptr) {
+              TVITEMW tvi{};
+              tvi.hItem = hItem;
+              tvi.mask = TVIF_PARAM;
+              if (TreeView_GetItem(hTree, &tvi)) {
+                JsonNodeData *pData =
+                    reinterpret_cast<JsonNodeData *>(tvi.lParam);
+                if (pData != nullptr) {
+                  try {
+                    const ojson &val =
+                        pData->path.empty()
+                            ? pFrame->m_jsonDoc
+                            : pFrame->m_jsonDoc.at(
+                                  ojson::json_pointer(pData->path));
+                    RedrawGuard guard(hTree, nullptr);
+                    if (val.is_object()) {
+                      for (auto &el : val.items()) {
+                        InsertJsonNode(hTree, hItem, el.key(), el.value(),
+                                       pData->path, false);
+                      }
+                    } else if (val.is_array()) {
+                      for (size_t i = 0; i < val.size(); ++i) {
+                        InsertJsonNode(hTree, hItem, std::to_string(i), val[i],
+                                       pData->path, true);
+                      }
+                    }
+                  } catch (...) {
                   }
                 }
-                SendMessage(hTree, WM_SETREDRAW, TRUE, 0);
-              } catch (...) {
-                // 路径解析失败（通常不会发生，除非文档中途被外部篡改）
               }
             }
           }
-        }
-      } else if (lpnmhdr->code == TVN_DELETEITEMW) {
-        LPNMTREEVIEWW pnmtv = (LPNMTREEVIEWW)lParam;
-        JsonNodeData *pData = (JsonNodeData *)pnmtv->itemOld.lParam;
-        if (pData) {
+        } else if (lpnmhdr->code == TVN_DELETEITEMW) {
+          LPNMTREEVIEWW pnmtv = reinterpret_cast<LPNMTREEVIEWW>(lParam);
+          JsonNodeData *pData =
+              reinterpret_cast<JsonNodeData *>(pnmtv->itemOld.lParam);
           delete pData;
-        }
-      } else if (lpnmhdr->code == NM_DBLCLK ||
-                 lpnmhdr->code == TVN_SELCHANGEDW) {
-        HWND hTree = lpnmhdr->hwndFrom;
-        HTREEITEM hItem = TreeView_GetSelection(hTree);
-        if (hItem) {
-          TVITEMW tvi = {0};
-          wchar_t textBuf[256];
-          tvi.hItem = hItem;
-          tvi.mask = TVIF_PARAM;
-          if (TreeView_GetItem(hTree, &tvi)) {
-            JsonNodeData *pData = (JsonNodeData *)tvi.lParam;
-            MyCFrame *pFrame = (MyCFrame *)GetFrame(hwnd);
-            if (pFrame && pFrame->m_hWndLastView && pData) {
-              JumpToPath(pFrame->m_hWndLastView, pData->path);
-            }
+        } else if (lpnmhdr->code == NM_RCLICK) {
+          POINT pt{};
+          GetCursorPos(&pt);
+          TVHITTESTINFO ht{};
+          ht.pt = pt;
+          ScreenToClient(lpnmhdr->hwndFrom, &ht.pt);
+          HTREEITEM hHit = TreeView_HitTest(lpnmhdr->hwndFrom, &ht);
+          if (hHit != nullptr) {
+            TreeView_SelectItem(lpnmhdr->hwndFrom, hHit);
+          }
+          return 0;
+        } else if (lpnmhdr->code == TVN_SELCHANGEDW && pFrame != nullptr &&
+                   !pFrame->m_bProgrammaticSelect) {
+          LPNMTREEVIEWW pnmtv = reinterpret_cast<LPNMTREEVIEWW>(lParam);
+          JsonNodeData *pData =
+              reinterpret_cast<JsonNodeData *>(pnmtv->itemNew.lParam);
+          if (pData != nullptr && pFrame->m_hWndLastView != nullptr &&
+              IsWindow(pFrame->m_hWndLastView)) {
+            pFrame->JumpToPath(pFrame->m_hWndLastView, pData->path);
           }
         }
       }
+      return 0;
+    }
+    }
+  } catch (const std::exception &e) {
+    MyCFrame *pFrame =
+        reinterpret_cast<MyCFrame *>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (pFrame != nullptr) {
+      HWND host = pFrame->GetHostHwnd();
+      if (host != nullptr && IsWindow(host)) {
+        std::wstring msg = L"JSTool Error: " + utf8_to_utf16(e.what());
+        Editor_SetStatusW(host, msg.c_str());
+      }
     }
     return 0;
+  } catch (...) {
+    return 0;
   }
-  }
-  return DefWindowProc(hwnd, uMsg, wParam, lParam);
+  return DefWindowProcW(hwnd, uMsg, wParam, lParam);
 }

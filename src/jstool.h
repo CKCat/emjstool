@@ -1,18 +1,35 @@
 #pragma once
 
 #include "resource.h"
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
-#include <nlohmann/json.hpp>
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #include <windowsx.h>
-
 #include <commctrl.h>
+#include <imm.h>
+#include <nlohmann/json.hpp>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
 #pragma comment(lib, "comctl32.lib")
+#pragma comment(lib, "imm32.lib")
 
 #define VERIFY(f) _ASSERTE(f)
 #define ETL_FRAME_CLASS_NAME MyCFrame
 #include "etlframe.h"
+
+struct EmJsonOptions {
+  int eolMode = 0; // 0: Auto, 1: Win, 2: Unix
+  bool minKeepComments = false;
+  bool formatUseSpaces = true;
+  int formatSpaces = 4;
+  bool formatKeepIndent = false;
+};
 
 class MyCFrame : public CETLFrame<MyCFrame> {
 public:
@@ -22,15 +39,15 @@ public:
     _IDS_STATUS = IDS_NAME,
     _IDS_VER = 0,
     _USE_LOC_DLL = 0,
-    _IDB_BITMAP = IDB_ICON_TRUE_SMALL,
-    _IDB_16C_24 = 0,
-    _IDB_TRUE_16_DEFAULT = 0,
-    _IDB_TRUE_16_HOT = 0,
-    _IDB_TRUE_16_BW = 0,
-    _IDB_TRUE_24_DEFAULT = 0,
-    _IDB_TRUE_24_HOT = 0,
-    _IDB_TRUE_24_BW = 0,
-    _MASK_TRUE_COLOR = RGB(255, 255, 255),
+    _IDB_BITMAP = IDB_TOOLBAR_16_DEFAULT,
+    _IDB_16C_24 = IDB_TOOLBAR_24_DEFAULT,
+    _IDB_TRUE_16_DEFAULT = IDB_TOOLBAR_16_DEFAULT,
+    _IDB_TRUE_16_HOT = IDB_TOOLBAR_16_HOT,
+    _IDB_TRUE_16_BW = IDB_TOOLBAR_16_BW,
+    _IDB_TRUE_24_DEFAULT = IDB_TOOLBAR_24_DEFAULT,
+    _IDB_TRUE_24_HOT = IDB_TOOLBAR_24_HOT,
+    _IDB_TRUE_24_BW = IDB_TOOLBAR_24_BW,
+    _MASK_TRUE_COLOR = RGB(0, 0, 0),
     _ALLOW_OPEN_SAME_GROUP = 0,
     _ALLOW_MULTIPLE_INSTANCES = 0,
     _MAX_EE_VERSION = 0,
@@ -39,59 +56,111 @@ public:
     _SUPPORT_EE_STD = 0
   };
 
-  MyCFrame()
-      : m_hCustomBar(NULL), m_hTreeView(NULL), m_hSearchBox(NULL),
-        m_hWndLastView(NULL), m_nBarID(0), m_bUpdating(false) {}
+  MyCFrame() = default;
+  ~MyCFrame();
 
   void OnCommand(HWND hwnd);
   void OnEvents(HWND hwnd, UINT nEvent, LPARAM lParam);
 
-  // 自定义栏窗口过程
   static LRESULT CALLBACK CustomBarProc(HWND hwnd, UINT uMsg, WPARAM wParam,
                                         LPARAM lParam);
+  static INT_PTR CALLBACK OptionsDlgProc(HWND hwndDlg, UINT uMsg, WPARAM wParam,
+                                         LPARAM lParam);
 
   BOOL QueryStatus(HWND hwnd, LPBOOL pbChecked) {
-    *pbChecked = FALSE;
+    (void)hwnd;
+    if (pbChecked != nullptr) {
+      *pbChecked =
+          (m_hCustomBar != nullptr && IsWindow(m_hCustomBar)) ? TRUE : FALSE;
+    }
     return TRUE;
   }
 
-  BOOL DisableAutoComplete(HWND hwnd) { return FALSE; }
-  BOOL UseDroppedFiles(HWND hwnd) { return FALSE; }
-  BOOL QueryUninstall(HWND hwnd) { return FALSE; }
-  BOOL SetUninstall(HWND hwnd, LPTSTR command, LPTSTR param) {
-    return UNINSTALL_SIMPLE_DELETE;
-  }
-  BOOL QueryProperties(HWND hwnd) { return FALSE; }
-  BOOL SetProperties(HWND hwnd) { return FALSE; }
-  BOOL PreTranslateMessage(HWND hwnd, MSG *pMsg) {
-    if (pMsg->message >= WM_KEYFIRST && pMsg->message <= WM_KEYLAST) {
-      HWND hFocus = GetFocus();
-      if (hFocus && (hFocus == m_hSearchBox || hFocus == m_hTreeView)) {
-        if (pMsg->message == WM_KEYDOWN && pMsg->wParam == VK_RETURN &&
-            hFocus == m_hSearchBox) {
-          SendMessage(GetParent(m_hSearchBox), WM_COMMAND,
-                      MAKEWPARAM(GetDlgCtrlID(m_hSearchBox), 1),
-                      (LPARAM)m_hSearchBox);
-          return TRUE;
-        }
-        TranslateMessage(pMsg);
-        DispatchMessage(pMsg);
-        return TRUE;
-      }
-    }
+  BOOL DisableAutoComplete(HWND hwnd) {
+    (void)hwnd;
     return FALSE;
   }
-  LRESULT UserMessage(HWND hwnd, WPARAM wParam, LPARAM lParam) { return NULL; }
+  BOOL UseDroppedFiles(HWND hwnd) {
+    (void)hwnd;
+    return FALSE;
+  }
+  BOOL QueryUninstall(HWND hwnd) {
+    (void)hwnd;
+    return FALSE;
+  }
+  BOOL SetUninstall(HWND hwnd, LPTSTR command, LPTSTR param) {
+    (void)hwnd;
+    (void)command;
+    (void)param;
+    return UNINSTALL_SIMPLE_DELETE;
+  }
+  BOOL QueryProperties(HWND hwnd) {
+    (void)hwnd;
+    return TRUE;
+  }
+  BOOL SetProperties(HWND hwnd);
+  BOOL PreTranslateMessage(HWND hwnd, MSG *pMsg);
+  LRESULT UserMessage(HWND hwnd, WPARAM wParam, LPARAM lParam) {
+    (void)hwnd;
+    (void)wParam;
+    (void)lParam;
+    return 0;
+  }
 
 private:
-  HWND m_hCustomBar;
-  HWND m_hTreeView;
-  HWND m_hSearchBox;
-  HWND m_hWndLastView;
-  UINT m_nBarID;
-  bool m_bUpdating;
-  nlohmann::json m_jsonDoc;
+  HWND m_hCustomBar = nullptr;
+  HWND m_hTreeView = nullptr;
+  HWND m_hSearchBox = nullptr;
+  HWND m_hBtnRefresh = nullptr;
+  HWND m_hSearchStatus = nullptr;
+  HWND m_hWndLastView = nullptr;
+  UINT m_nBarID = 0;
+  bool m_bUpdating = false;
+  bool m_bProgrammaticSelect = false;
+  bool m_isJsonLines = false;
+  bool m_hasValidDoc = false;
+  bool m_bOptionsLoaded = false;
+
+  EmJsonOptions m_options;
+  nlohmann::ordered_json m_jsonDoc;
+
+  // Search state
+  std::wstring m_lastSearchQuery;
+  std::vector<std::string> m_searchResults;
+  size_t m_searchIndex = 0;
+
+  // DPI, Theme & cached GDI resources
+  UINT m_nDpi = 96;
+  bool m_isVeryDark = false;
+  UINT m_cachedIconDpi = 0;
+  bool m_cachedIconDark = false;
+  HFONT m_hUiFont = nullptr;
+  HBRUSH m_hBarBrush = nullptr;
+  COLORREF m_crBarBack = RGB(255, 255, 255);
+  COLORREF m_crBarText = RGB(0, 0, 0);
+  std::unordered_map<UINT, HBITMAP> m_menuIconCache;
+
+  int ScaleDpi(int px) const noexcept { return MulDiv(px, (int)m_nDpi, 96); }
+  HWND GetHostHwnd() const noexcept;
+  void ResetCustomBarState() noexcept;
+  bool IsImeComposing(HWND hwnd) const;
+  void LoadOptions();
+  void SaveOptions();
+  void SyncHostThemeAndDpi(HWND hwndView);
+  void ClearMenuIconCache();
+  void RefreshThemeAndDpi(HWND hwndView);
+  void RecreateUiFont();
+  void LayoutCustomBar(HWND hContainer);
+  void CleanupResources();
+  HBITMAP GetMenuIcon(UINT lightIconId, UINT darkIconId);
 
   void ToggleTreeView(HWND hwndView);
   void UpdateTreeView(HWND hwndView);
+  void ProcessJson(HWND hwndView, int commandId);
+  void JumpToPath(HWND hwndView, const std::string &path);
+  void ExecuteSearch(bool forceRefresh, bool backwards, bool navigate);
+  void SelectPathInTree(const std::string &pointerPath, bool keepSearchFocus);
+  void ShowTreeContextMenu(HWND hTree, POINT screenPt);
+  void SetSearchStatusText(const wchar_t *text);
+  bool ShowOptionsDialog(HWND hwndParent);
 };

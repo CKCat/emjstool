@@ -8,10 +8,48 @@ namespace HashTools {
 
 namespace {
 
-static constexpr char HEX_LOWER[] = "0123456789abcdef";
+static constexpr char kHexLower[] = "0123456789abcdef";
+
+struct ScopedAlgHandle {
+  BCRYPT_ALG_HANDLE handle = nullptr;
+  ScopedAlgHandle() = default;
+  explicit ScopedAlgHandle(BCRYPT_ALG_HANDLE h) noexcept : handle(h) {}
+  ~ScopedAlgHandle() {
+    if (handle != nullptr) {
+      BCryptCloseAlgorithmProvider(handle, 0);
+    }
+  }
+  ScopedAlgHandle(const ScopedAlgHandle &) = delete;
+  ScopedAlgHandle &operator=(const ScopedAlgHandle &) = delete;
+  ScopedAlgHandle(ScopedAlgHandle &&other) noexcept : handle(other.handle) {
+    other.handle = nullptr;
+  }
+  ScopedAlgHandle &operator=(ScopedAlgHandle &&other) noexcept {
+    if (this != &other) {
+      if (handle != nullptr) {
+        BCryptCloseAlgorithmProvider(handle, 0);
+      }
+      handle = other.handle;
+      other.handle = nullptr;
+    }
+    return *this;
+  }
+};
+
+struct ScopedHashHandle {
+  BCRYPT_HASH_HANDLE handle = nullptr;
+  ~ScopedHashHandle() {
+    if (handle != nullptr) {
+      BCryptDestroyHash(handle);
+    }
+  }
+  ScopedHashHandle() = default;
+  ScopedHashHandle(const ScopedHashHandle &) = delete;
+  ScopedHashHandle &operator=(const ScopedHashHandle &) = delete;
+};
 
 struct CachedAlg {
-  BCRYPT_ALG_HANDLE hAlg = NULL;
+  ScopedAlgHandle alg;
   DWORD cbHashObject = 0;
   DWORD cbHash = 0;
 };
@@ -20,7 +58,7 @@ const CachedAlg *GetCachedAlg(LPCWSTR algo) {
   static std::mutex mtx;
   static std::unordered_map<std::wstring, CachedAlg> cache;
 
-  if (!algo)
+  if (algo == nullptr)
     return nullptr;
 
   std::lock_guard<std::mutex> lock(mtx);
@@ -28,22 +66,25 @@ const CachedAlg *GetCachedAlg(LPCWSTR algo) {
   if (it != cache.end())
     return &it->second;
 
-  CachedAlg entry;
-  DWORD cbData = 0;
-  if (!BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(&entry.hAlg, algo, NULL, 0))) {
-    return nullptr;
-  }
-  if (!BCRYPT_SUCCESS(BCryptGetProperty(entry.hAlg, BCRYPT_OBJECT_LENGTH,
-                                        reinterpret_cast<PBYTE>(&entry.cbHashObject),
-                                        sizeof(DWORD), &cbData, 0)) ||
-      !BCRYPT_SUCCESS(BCryptGetProperty(entry.hAlg, BCRYPT_HASH_LENGTH,
-                                        reinterpret_cast<PBYTE>(&entry.cbHash),
-                                        sizeof(DWORD), &cbData, 0))) {
-    BCryptCloseAlgorithmProvider(entry.hAlg, 0);
+  BCRYPT_ALG_HANDLE rawHandle = nullptr;
+  if (!BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(&rawHandle, algo, nullptr, 0))) {
     return nullptr;
   }
 
-  auto inserted = cache.emplace(algo, entry);
+  CachedAlg entry;
+  entry.alg = ScopedAlgHandle(rawHandle);
+  DWORD cbData = 0;
+  if (!BCRYPT_SUCCESS(BCryptGetProperty(
+          entry.alg.handle, BCRYPT_OBJECT_LENGTH,
+          reinterpret_cast<PBYTE>(&entry.cbHashObject), sizeof(DWORD), &cbData,
+          0)) ||
+      !BCRYPT_SUCCESS(BCryptGetProperty(
+          entry.alg.handle, BCRYPT_HASH_LENGTH,
+          reinterpret_cast<PBYTE>(&entry.cbHash), sizeof(DWORD), &cbData, 0))) {
+    return nullptr;
+  }
+
+  auto inserted = cache.emplace(algo, std::move(entry));
   return &inserted.first->second;
 }
 
@@ -51,44 +92,45 @@ const CachedAlg *GetCachedAlg(LPCWSTR algo) {
 
 std::string ComputeHash(LPCWSTR algo, const std::string &input) {
   const CachedAlg *alg = GetCachedAlg(algo);
-  if (!alg)
+  if (alg == nullptr)
     return {};
 
   std::vector<BYTE> hashObject(alg->cbHashObject);
   std::vector<BYTE> hash(alg->cbHash);
-  BCRYPT_HASH_HANDLE hHash = NULL;
-  std::string result;
+  ScopedHashHandle hashHandle;
 
-  if (BCRYPT_SUCCESS(BCryptCreateHash(alg->hAlg, &hHash, hashObject.data(),
-                                      alg->cbHashObject, NULL, 0, 0))) {
-    bool ok = true;
-    size_t offset = 0;
-    const size_t total = input.size();
-    while (offset < total) {
-      const size_t remaining = total - offset;
-      const ULONG chunk = (remaining > static_cast<size_t>(ULONG_MAX))
-                              ? ULONG_MAX
-                              : static_cast<ULONG>(remaining);
-      if (!BCRYPT_SUCCESS(BCryptHashData(
-              hHash,
-              reinterpret_cast<PBYTE>(const_cast<char *>(input.data() + offset)),
-              chunk, 0))) {
-        ok = false;
-        break;
-      }
-      offset += chunk;
-    }
-
-    if (ok && BCRYPT_SUCCESS(BCryptFinishHash(hHash, hash.data(), alg->cbHash, 0))) {
-      result.resize(static_cast<size_t>(alg->cbHash) * 2);
-      for (DWORD i = 0; i < alg->cbHash; ++i) {
-        result[static_cast<size_t>(i) * 2] = HEX_LOWER[hash[i] >> 4];
-        result[static_cast<size_t>(i) * 2 + 1] = HEX_LOWER[hash[i] & 0x0F];
-      }
-    }
-    BCryptDestroyHash(hHash);
+  if (!BCRYPT_SUCCESS(BCryptCreateHash(alg->alg.handle, &hashHandle.handle,
+                                       hashObject.data(), alg->cbHashObject,
+                                       nullptr, 0, 0))) {
+    return {};
   }
 
+  size_t offset = 0;
+  const size_t total = input.size();
+  while (offset < total) {
+    const size_t remaining = total - offset;
+    const ULONG chunk = (remaining > static_cast<size_t>(ULONG_MAX))
+                            ? ULONG_MAX
+                            : static_cast<ULONG>(remaining);
+    if (!BCRYPT_SUCCESS(BCryptHashData(
+            hashHandle.handle,
+            reinterpret_cast<PBYTE>(const_cast<char *>(input.data() + offset)),
+            chunk, 0))) {
+      return {};
+    }
+    offset += chunk;
+  }
+
+  if (!BCRYPT_SUCCESS(
+          BCryptFinishHash(hashHandle.handle, hash.data(), alg->cbHash, 0))) {
+    return {};
+  }
+
+  std::string result(static_cast<size_t>(alg->cbHash) * 2, '\0');
+  for (DWORD i = 0; i < alg->cbHash; ++i) {
+    result[static_cast<size_t>(i) * 2] = kHexLower[hash[i] >> 4];
+    result[static_cast<size_t>(i) * 2 + 1] = kHexLower[hash[i] & 0x0F];
+  }
   return result;
 }
 

@@ -1,5 +1,4 @@
 #include "jsonl_utils.h"
-#include "resource.h"
 #include <gtest/gtest.h>
 
 TEST(JsonLinesTest, ValidJsonLines) {
@@ -22,33 +21,27 @@ TEST(JsonLinesTest, InvalidJsonLinesClearsOutput) {
 TEST(JsonLinesTest, ProcessJsonLinesFormat) {
   std::string input = "{\"z\":    1, \"a\": 2}\n{\"b\": 2}";
   std::string result;
-  EXPECT_TRUE(ProcessJsonLines(input, IDM_JSON_FORMAT, result));
+  EXPECT_TRUE(ProcessJsonLines(input, JsonLineMode::kFormat, result));
   EXPECT_EQ(result, "{\"z\":1,\"a\":2}\n{\"b\":2}");
 }
 
 TEST(JsonLinesTest, ProcessJsonLinesSort) {
   std::string input = "{\"z\": 1, \"a\": 2}\n{\"y\": 3, \"b\": 4}";
   std::string result;
-  EXPECT_TRUE(ProcessJsonLines(input, IDM_JSON_SORT, result));
+  EXPECT_TRUE(ProcessJsonLines(input, JsonLineMode::kSort, result));
   EXPECT_EQ(result, "{\"a\":2,\"z\":1}\n{\"b\":4,\"y\":3}");
-}
-
-TEST(JsonLinesTest, ProcessJsonLinesInvalidCommand) {
-  std::string input = "{\"a\": 1}\n{\"b\": 2}";
-  std::string result;
-  EXPECT_FALSE(ProcessJsonLines(input, 9999, result));
 }
 
 TEST(JsonLinesTest, ProcessJsonLinesSingleLineFallback) {
   std::string input = "{\"a\": 1}";
   std::string result;
-  EXPECT_FALSE(ProcessJsonLines(input, IDM_JSON_FORMAT, result));
+  EXPECT_FALSE(ProcessJsonLines(input, JsonLineMode::kFormat, result));
 }
 
 TEST(JsonLinesTest, EmptyLinesPreserved) {
   std::string input = "{\"a\": 1}\n\n{\"b\": 2}\r\n\r\n";
   std::string result;
-  EXPECT_TRUE(ProcessJsonLines(input, IDM_JSON_FORMAT, result));
+  EXPECT_TRUE(ProcessJsonLines(input, JsonLineMode::kFormat, result));
   EXPECT_EQ(result, "{\"a\":1}\n\n{\"b\":2}\r\n\r\n");
 }
 
@@ -62,6 +55,6 @@ TEST(JsonLinesTest, HandlesUtf8BomAndJson5Lines) {
   EXPECT_EQ(outJson[1]["c"], 3);
 
   std::string result;
-  EXPECT_TRUE(ProcessJsonLines(input, IDM_JSON_MINIFY, result));
+  EXPECT_TRUE(ProcessJsonLines(input, JsonLineMode::kMinify, result));
   EXPECT_EQ(result, "{\"b\":1,\"a\":2}\n{\"c\":3}");
 }
