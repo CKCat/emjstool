@@ -14,8 +14,13 @@
 #include <windowsx.h>
 #include <commctrl.h>
 #include <imm.h>
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -126,14 +131,35 @@ private:
   bool m_frameCounted = false;
 
   PluginOptions m_options;
-  JsonTreeArena m_treeArena;
-  std::wstring m_cachedDocW;
-  std::vector<size_t> m_cachedLineStarts;
+  std::shared_ptr<const JsonTreeArena> m_treeArena;
+  std::vector<HTREEITEM> m_nodeToTreeItem;
 
   // Search state (node indices into m_treeArena)
   std::wstring m_lastSearchQuery;
   std::vector<uint32_t> m_searchResults;
   size_t m_searchIndex = 0;
+
+  struct AsyncSearchState {
+    std::atomic<uint64_t> generation{0};
+    std::mutex mtx;
+    std::condition_variable cv;
+    bool stop = false;
+    bool hasPendingJob = false;
+    uint64_t pendingGen = 0;
+    std::shared_ptr<const JsonTreeArena> pendingArena;
+    std::string pendingQueryUtf8;
+    std::wstring pendingQueryW;
+    bool pendingNavigate = false;
+    HWND notifyHwnd = nullptr;
+
+    bool hasResult = false;
+    uint64_t resultGen = 0;
+    std::wstring resultQueryW;
+    std::vector<uint32_t> resultIndices;
+    bool resultNavigate = false;
+  };
+  std::shared_ptr<AsyncSearchState> m_searchState;
+  std::thread m_searchWorker;
 
   // DPI, Theme & cached GDI resources
   UINT m_nDpi = 96;
@@ -151,7 +177,12 @@ private:
 
   int ScaleDpi(int px) const noexcept { return MulDiv(px, (int)m_nDpi, 96); }
   HWND GetHostHwnd() const noexcept;
-  void ClearDocCache() noexcept;
+  void EnsureSearchWorkerStarted();
+  void StopSearchWorker() noexcept;
+  void CancelAsyncSearch() noexcept;
+  void ApplySearchResults(uint64_t gen, const std::wstring &query,
+                          std::vector<uint32_t> &&results, bool navigate);
+  void UpdateSearchNavButtons() noexcept;
   void ResetCustomBarState() noexcept;
   void ReleaseFrameResources() noexcept;
   bool IsImeComposing(HWND hwnd) const;
@@ -174,7 +205,7 @@ private:
   void ScheduleTreeViewSync();
   void UpdateTreeView(HWND hwndView, bool isAutoSync = false);
   void ProcessJson(HWND hwndView, int commandId);
-  void JumpToPath(HWND hwndView, const std::string &path);
+  void JumpToNode(HWND hwndView, uint32_t nodeIdx);
   void ExecuteSearch(bool forceRefresh, bool backwards, bool navigate);
   void SelectNodeInTree(uint32_t targetNodeIdx, bool keepSearchFocus);
   void ShowTreeContextMenu(HWND hTree, POINT screenPt);

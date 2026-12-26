@@ -26,11 +26,14 @@ namespace {
 
 constexpr UINT_PTR kSearchDebounceTimerId = 1;
 constexpr UINT kSearchDebounceMs = 150;
+constexpr UINT kLargeTreeSearchDebounceMs = 250;
 constexpr UINT_PTR kDocSyncTimerId = 2;
 constexpr UINT kDocSyncDebounceMs = 80;
+constexpr UINT WM_APP_SEARCH_DONE = WM_APP + 101;
+constexpr size_t kAsyncSearchNodeThreshold = 2000;
 constexpr size_t kMaxExpandAllBudget = 5000;
 constexpr size_t kMaxAutoSyncDocChars = 4u * 1024u * 1024u; // 8 MB UTF-16
-constexpr size_t kMaxCachedDocChars = 8u * 1024u * 1024u; // 16 MB UTF-16
+constexpr size_t kMaxFallbackLocateChars = 4u * 1024u * 1024u; // 8 MB UTF-16
 constexpr wchar_t kTreeViewClassName[] = L"EmJSONTreeViewContainer";
 
 std::atomic<int> s_liveFrames{0};
@@ -74,7 +77,8 @@ void CleanStringW(wchar_t *sz) noexcept {
 }
 
 void InsertJsonNode(HWND hTreeView, HTREEITEM hParent,
-                    const JsonTreeArena &arena, uint32_t nodeIdx) {
+                    const JsonTreeArena &arena, uint32_t nodeIdx,
+                    std::vector<HTREEITEM> *nodeToItem) {
   if (nodeIdx >= arena.NodeCount())
     return;
   const JsonTreeNode &node = arena.Node(nodeIdx);
@@ -96,35 +100,11 @@ void InsertJsonNode(HWND hTreeView, HTREEITEM hParent,
           ? 1
           : 0;
 
-  TreeView_InsertItem(hTreeView, &tvis);
-}
-
-void BuildLineStarts(const std::wstring &text,
-                     std::vector<size_t> &outLineStarts) {
-  outLineStarts.clear();
-  outLineStarts.push_back(0);
-  const size_t n = text.size();
-  for (size_t i = 0; i < n; ++i) {
-    const wchar_t c = text[i];
-    if (c == L'\r') {
-      if (i + 1 < n && text[i + 1] == L'\n')
-        ++i;
-      outLineStarts.push_back(i + 1);
-    } else if (c == L'\n') {
-      outLineStarts.push_back(i + 1);
-    }
+  HTREEITEM hItem = TreeView_InsertItem(hTreeView, &tvis);
+  if (hItem != nullptr && nodeToItem != nullptr &&
+      nodeIdx < nodeToItem->size()) {
+    (*nodeToItem)[nodeIdx] = hItem;
   }
-}
-
-POINT_PTR OffsetToPointFromLineStarts(const std::vector<size_t> &lineStarts,
-                                      size_t textLen, size_t offset) noexcept {
-  const size_t clamped = (std::min)(offset, textLen);
-  auto it = std::upper_bound(lineStarts.begin(), lineStarts.end(), clamped);
-  if (it != lineStarts.begin())
-    --it;
-  const size_t lineIdx = static_cast<size_t>(it - lineStarts.begin());
-  const size_t col = clamped - *it;
-  return {static_cast<INT_PTR>(col), static_cast<INT_PTR>(lineIdx)};
 }
 
 void AdvanceOffsetToPoint(const std::wstring &text, size_t fromOffset,
@@ -348,14 +328,146 @@ HWND MyCFrame::GetHostHwnd() const noexcept {
 constexpr UINT_PTR kSearchSubclassId = 1;
 constexpr wchar_t kSearchCueText[] = L"Search keys or values...";
 
-void MyCFrame::ClearDocCache() noexcept {
-  m_cachedDocW.clear();
-  m_cachedDocW.shrink_to_fit();
-  m_cachedLineStarts.clear();
-  m_cachedLineStarts.shrink_to_fit();
+void MyCFrame::EnsureSearchWorkerStarted() {
+  if (!m_searchState) {
+    m_searchState = std::make_shared<AsyncSearchState>();
+  }
+  if (m_searchWorker.joinable()) {
+    return;
+  }
+  std::shared_ptr<AsyncSearchState> state = m_searchState;
+  m_searchWorker = std::thread([state]() {
+    for (;;) {
+      uint64_t gen = 0;
+      std::shared_ptr<const JsonTreeArena> arena;
+      std::string queryUtf8;
+      std::wstring queryW;
+      bool navigate = false;
+      HWND hwnd = nullptr;
+
+      {
+        std::unique_lock<std::mutex> lock(state->mtx);
+        state->cv.wait(lock, [&]() {
+          return state->stop || state->hasPendingJob;
+        });
+        if (state->stop) {
+          return;
+        }
+        gen = state->pendingGen;
+        arena = std::move(state->pendingArena);
+        queryUtf8 = std::move(state->pendingQueryUtf8);
+        queryW = std::move(state->pendingQueryW);
+        navigate = state->pendingNavigate;
+        hwnd = state->notifyHwnd;
+        state->hasPendingJob = false;
+      }
+
+      if (!arena || hwnd == nullptr ||
+          state->generation.load(std::memory_order_acquire) != gen) {
+        continue;
+      }
+
+      std::vector<uint32_t> hits;
+      const bool completed =
+          arena->SearchNodes(queryUtf8, hits, &state->generation, gen);
+      if (!completed ||
+          state->generation.load(std::memory_order_acquire) != gen) {
+        continue;
+      }
+
+      {
+        std::lock_guard<std::mutex> lock(state->mtx);
+        if (state->stop || state->notifyHwnd != hwnd ||
+            state->generation.load(std::memory_order_acquire) != gen) {
+          continue;
+        }
+        state->hasResult = true;
+        state->resultGen = gen;
+        state->resultQueryW = std::move(queryW);
+        state->resultIndices = std::move(hits);
+        state->resultNavigate = navigate;
+        PostMessageW(hwnd, WM_APP_SEARCH_DONE, 0, 0);
+      }
+    }
+  });
+}
+
+void MyCFrame::CancelAsyncSearch() noexcept {
+  if (!m_searchState) {
+    return;
+  }
+  m_searchState->generation.fetch_add(1, std::memory_order_acq_rel);
+  std::lock_guard<std::mutex> lock(m_searchState->mtx);
+  m_searchState->hasPendingJob = false;
+  m_searchState->pendingArena.reset();
+  m_searchState->pendingQueryUtf8.clear();
+  m_searchState->pendingQueryW.clear();
+  m_searchState->hasResult = false;
+  m_searchState->resultIndices.clear();
+  m_searchState->resultQueryW.clear();
+}
+
+void MyCFrame::StopSearchWorker() noexcept {
+  if (m_searchState) {
+    m_searchState->generation.fetch_add(1, std::memory_order_acq_rel);
+    {
+      std::lock_guard<std::mutex> lock(m_searchState->mtx);
+      m_searchState->stop = true;
+      m_searchState->hasPendingJob = false;
+      m_searchState->pendingArena.reset();
+      m_searchState->notifyHwnd = nullptr;
+      m_searchState->hasResult = false;
+    }
+    m_searchState->cv.notify_all();
+  }
+  if (m_searchWorker.joinable()) {
+    try {
+      m_searchWorker.join();
+    } catch (...) {
+    }
+  }
+  m_searchState.reset();
+}
+
+void MyCFrame::UpdateSearchNavButtons() noexcept {
+  const bool canStep = !m_searchResults.empty();
+  if (m_hBtnPrev != nullptr && IsWindow(m_hBtnPrev))
+    EnableWindow(m_hBtnPrev, canStep ? TRUE : FALSE);
+  if (m_hBtnNext != nullptr && IsWindow(m_hBtnNext))
+    EnableWindow(m_hBtnNext, canStep ? TRUE : FALSE);
+}
+
+void MyCFrame::ApplySearchResults(uint64_t gen, const std::wstring &query,
+                                  std::vector<uint32_t> &&results,
+                                  bool navigate) {
+  (void)gen;
+  m_lastSearchQuery = query;
+  m_searchResults = std::move(results);
+  m_searchIndex = 0;
+
+  if (m_searchResults.empty()) {
+    UpdateSearchNavButtons();
+    SetSearchStatusText(L"0 / 0");
+    return;
+  }
+
+  UpdateSearchNavButtons();
+  wchar_t statusBuf[64];
+  StringCchPrintfW(statusBuf, _countof(statusBuf), L"%zu / %zu",
+                   m_searchIndex + 1, m_searchResults.size());
+  SetSearchStatusText(statusBuf);
+
+  if (navigate) {
+    SelectNodeInTree(m_searchResults[m_searchIndex], true);
+  }
 }
 
 void MyCFrame::ResetCustomBarState() noexcept {
+  CancelAsyncSearch();
+  if (m_searchState) {
+    std::lock_guard<std::mutex> lock(m_searchState->mtx);
+    m_searchState->notifyHwnd = nullptr;
+  }
   m_hCustomBar = nullptr;
   m_hTreeView = nullptr;
   m_hSearchBox = nullptr;
@@ -368,12 +480,15 @@ void MyCFrame::ResetCustomBarState() noexcept {
   m_docOutdated = false;
   m_pendingDocSync = false;
   m_lastParseError.clear();
-  ClearDocCache();
+  m_nodeToTreeItem.clear();
+  m_nodeToTreeItem.shrink_to_fit();
 }
 
 void MyCFrame::ReleaseFrameResources() noexcept {
-  m_treeArena.Clear();
-  ClearDocCache();
+  StopSearchWorker();
+  m_treeArena.reset();
+  m_nodeToTreeItem.clear();
+  m_nodeToTreeItem.shrink_to_fit();
   m_searchResults.clear();
   m_searchResults.shrink_to_fit();
   m_lastSearchQuery.clear();
@@ -445,19 +560,33 @@ LRESULT CALLBACK MyCFrame::SearchBoxSubclassProc(HWND hWnd, UINT uMsg,
   }
 
   const LRESULT res = DefSubclassProc(hWnd, uMsg, wParam, lParam);
-  if (pFrame != nullptr && pFrame->m_barPalette.useCustomDark) {
-    switch (uMsg) {
-    case WM_SETFOCUS:
-    case WM_KILLFOCUS:
-    case WM_SETTEXT:
-    case WM_CHAR:
-    case WM_PASTE:
-    case WM_CUT:
-    case WM_CLEAR:
-      InvalidateRect(hWnd, nullptr, TRUE);
-      break;
-    default:
-      break;
+  if (pFrame != nullptr) {
+    if (uMsg == WM_IME_ENDCOMPOSITION) {
+      HWND hParent = GetParent(hWnd);
+      if (hParent != nullptr && IsWindow(hParent) &&
+          GetWindowTextLengthW(hWnd) > 0) {
+        const bool isLarge =
+            (pFrame->m_treeArena != nullptr &&
+             pFrame->m_treeArena->NodeCount() >= kAsyncSearchNodeThreshold);
+        SetTimer(hParent, kSearchDebounceTimerId,
+                 isLarge ? kLargeTreeSearchDebounceMs : kSearchDebounceMs,
+                 nullptr);
+      }
+    }
+    if (pFrame->m_barPalette.useCustomDark) {
+      switch (uMsg) {
+      case WM_SETFOCUS:
+      case WM_KILLFOCUS:
+      case WM_SETTEXT:
+      case WM_CHAR:
+      case WM_PASTE:
+      case WM_CUT:
+      case WM_CLEAR:
+        InvalidateRect(hWnd, nullptr, TRUE);
+        break;
+      default:
+        break;
+      }
     }
   }
   return res;
@@ -1059,42 +1188,72 @@ void MyCFrame::ProcessJson(HWND hwnd, int commandId) {
 // 树视图导航与搜索
 // --------------------------------------------------------------------------------
 
-void MyCFrame::JumpToPath(HWND hwndView, const std::string &path) {
-  if (hwndView == nullptr || !IsWindow(hwndView))
+void MyCFrame::JumpToNode(HWND hwndView, uint32_t nodeIdx) {
+  if (hwndView == nullptr || !IsWindow(hwndView) || m_treeArena == nullptr ||
+      !m_treeArena->IsValid() || nodeIdx >= m_treeArena->NodeCount()) {
     return;
+  }
 
-  if (path.empty()) {
+  const JsonTreeNode &node = m_treeArena->Node(nodeIdx);
+  if (node.isRoot) {
     POINT_PTR pt = {0, 0};
     Editor_SetCaretPos(hwndView, POS_LOGICAL_W, &pt);
     return;
   }
 
-  const bool useCache = (!m_docOutdated && !m_cachedDocW.empty() &&
-                         !m_cachedLineStarts.empty());
-  std::wstring tempText;
-  const std::wstring &wText = useCache ? m_cachedDocW : (tempText = ReadDocumentTextW(hwndView));
+  // O(1) direct jump using source coordinates captured during parse.
+  if (!m_docOutdated && node.HasSourcePos()) {
+    POINT_PTR ptStart{static_cast<INT_PTR>(node.srcColStart),
+                      static_cast<INT_PTR>(node.srcLine)};
+    POINT_PTR ptEnd{static_cast<INT_PTR>(node.srcColEnd),
+                    static_cast<INT_PTR>(node.srcLine)};
+    Editor_SetCaretPos(hwndView, POS_LOGICAL_W, &ptStart);
+    SNDMSG(hwndView, EE_SET_CARET_POS,
+           MAKEWPARAM(POS_LOGICAL_W | POS_SCROLL_CENTER | POS_SCROLL_ALWAYS,
+                      TRUE),
+           reinterpret_cast<LPARAM>(&ptEnd));
+    Editor_Redraw(hwndView, TRUE);
+    return;
+  }
+
+  // Outdated or missing source pos: bounded fallback to avoid UI freezes on large files.
+  const bool isLargeDoc = (Editor_Info(hwndView, EI_IS_LARGE_DOC, 0) != 0);
+  bool exceeded = false;
+  std::wstring wText =
+      isLargeDoc
+          ? std::wstring{}
+          : ReadDocumentTextW(hwndView, kMaxFallbackLocateChars, &exceeded);
+  if (isLargeDoc || exceeded) {
+    if (node.HasSourcePos()) {
+      const UINT_PTR lines = Editor_GetLines(hwndView, POS_LOGICAL_W);
+      const INT_PTR maxLine =
+          (lines > 0) ? static_cast<INT_PTR>(lines - 1) : 0;
+      const INT_PTR targetLine =
+          (std::min)(static_cast<INT_PTR>(node.srcLine), maxLine);
+      POINT_PTR ptStart{0, targetLine};
+      Editor_SetCaretPos(hwndView, POS_LOGICAL_W, &ptStart);
+      Editor_Redraw(hwndView, TRUE);
+    }
+    Editor_SetStatusW(
+        hwndView,
+        L"TreeView is outdated; jumped to last parsed position (click Refresh).");
+    return;
+  }
   if (wText.empty())
     return;
 
-  SourceSpan span = LocateJsonPointer(wText, path, m_treeArena.IsJsonLines());
+  const std::string path = m_treeArena->BuildJsonPointer(nodeIdx);
+  SourceSpan span = LocateJsonPointer(wText, path, m_treeArena->IsJsonLines());
   if (!span.found) {
     Editor_SetStatusW(hwndView, L"Could not locate node in document.");
     return;
   }
 
   POINT_PTR ptStart{0, 0};
-  POINT_PTR ptEnd{0, 0};
-  if (useCache) {
-    ptStart = OffsetToPointFromLineStarts(m_cachedLineStarts, wText.size(),
-                                          span.startOffset);
-    ptEnd = OffsetToPointFromLineStarts(m_cachedLineStarts, wText.size(),
-                                        span.endOffset);
-  } else {
-    AdvanceOffsetToPoint(wText, 0, span.startOffset, ptStart);
-    ptEnd = ptStart;
-    if (span.endOffset > span.startOffset) {
-      AdvanceOffsetToPoint(wText, span.startOffset, span.endOffset, ptEnd);
-    }
+  AdvanceOffsetToPoint(wText, 0, span.startOffset, ptStart);
+  POINT_PTR ptEnd = ptStart;
+  if (span.endOffset > span.startOffset) {
+    AdvanceOffsetToPoint(wText, span.startOffset, span.endOffset, ptEnd);
   }
 
   Editor_SetCaretPos(hwndView, POS_LOGICAL_W, &ptStart);
@@ -1106,35 +1265,32 @@ void MyCFrame::JumpToPath(HWND hwndView, const std::string &path) {
 
 void MyCFrame::SelectNodeInTree(uint32_t targetNodeIdx, bool keepSearchFocus) {
   if (m_hTreeView == nullptr || !IsWindow(m_hTreeView) ||
-      !m_treeArena.IsValid() || targetNodeIdx >= m_treeArena.NodeCount()) {
+      m_treeArena == nullptr || !m_treeArena->IsValid() ||
+      targetNodeIdx >= m_treeArena->NodeCount()) {
     return;
   }
 
   std::vector<uint32_t> chain;
   uint32_t cur = targetNodeIdx;
-  while (cur != kInvalidNodeIndex && cur < m_treeArena.NodeCount()) {
+  while (cur != kInvalidNodeIndex && cur < m_treeArena->NodeCount()) {
     chain.push_back(cur);
-    if (m_treeArena.Node(cur).isRoot)
+    if (m_treeArena->Node(cur).isRoot)
       break;
-    cur = m_treeArena.Node(cur).parent;
+    cur = m_treeArena->Node(cur).parent;
   }
   std::reverse(chain.begin(), chain.end());
 
+  m_bProgrammaticSelect = true;
   HTREEITEM hItem = TreeView_GetRoot(m_hTreeView);
   for (size_t i = 1; i < chain.size() && hItem != nullptr; ++i) {
-    TreeView_Expand(m_hTreeView, hItem, TVE_EXPAND);
-    const LPARAM expectedParam = static_cast<LPARAM>(chain[i]) + 1;
-    HTREEITEM hChild = TreeView_GetChild(m_hTreeView, hItem);
-    HTREEITEM hNext = nullptr;
-    while (hChild != nullptr) {
-      TVITEMW tvi{};
-      tvi.hItem = hChild;
-      tvi.mask = TVIF_PARAM;
-      if (TreeView_GetItem(m_hTreeView, &tvi) && tvi.lParam == expectedParam) {
-        hNext = hChild;
-        break;
-      }
-      hChild = TreeView_GetNextSibling(m_hTreeView, hChild);
+    const uint32_t childIdx = chain[i];
+    HTREEITEM hNext = (childIdx < m_nodeToTreeItem.size())
+                          ? m_nodeToTreeItem[childIdx]
+                          : nullptr;
+    if (hNext == nullptr) {
+      TreeView_Expand(m_hTreeView, hItem, TVE_EXPAND);
+      hNext = (childIdx < m_nodeToTreeItem.size()) ? m_nodeToTreeItem[childIdx]
+                                                   : nullptr;
     }
     if (hNext == nullptr)
       break;
@@ -1142,14 +1298,14 @@ void MyCFrame::SelectNodeInTree(uint32_t targetNodeIdx, bool keepSearchFocus) {
   }
 
   if (hItem != nullptr) {
-    m_bProgrammaticSelect = keepSearchFocus;
     TreeView_SelectSetFirstVisible(m_hTreeView, hItem);
     TreeView_SelectItem(m_hTreeView, hItem);
-    m_bProgrammaticSelect = false;
-    if (keepSearchFocus && m_hWndLastView != nullptr &&
-        IsWindow(m_hWndLastView)) {
-      JumpToPath(m_hWndLastView, m_treeArena.BuildJsonPointer(targetNodeIdx));
-    }
+  }
+  m_bProgrammaticSelect = false;
+
+  if (hItem != nullptr && keepSearchFocus && m_hWndLastView != nullptr &&
+      IsWindow(m_hWndLastView)) {
+    JumpToNode(m_hWndLastView, targetNodeIdx);
   }
 }
 
@@ -1159,17 +1315,24 @@ void MyCFrame::ExecuteSearch(bool forceRefresh, bool backwards, bool navigate) {
     return;
   }
 
-  if (HWND hParent = GetParent(m_hSearchBox)) {
-    KillTimer(hParent, kSearchDebounceTimerId);
+  HWND hContainer = GetParent(m_hSearchBox);
+  if (hContainer != nullptr) {
+    KillTimer(hContainer, kSearchDebounceTimerId);
   }
 
   const int len = GetWindowTextLengthW(m_hSearchBox);
   if (len <= 0) {
+    CancelAsyncSearch();
+    const bool hadQuery = !m_lastSearchQuery.empty();
+    const bool hadResults = !m_searchResults.empty();
     m_lastSearchQuery.clear();
     m_searchResults.clear();
     m_searchIndex = 0;
+    UpdateSearchNavButtons();
     SetSearchStatusText(L"");
-    LayoutCustomBar(GetParent(m_hSearchBox));
+    if (hadQuery || hadResults) {
+      LayoutCustomBar(hContainer);
+    }
     return;
   }
 
@@ -1177,45 +1340,72 @@ void MyCFrame::ExecuteSearch(bool forceRefresh, bool backwards, bool navigate) {
   GetWindowTextW(m_hSearchBox, &query[0], len + 1);
   query.resize(static_cast<size_t>(len));
 
-  if (!m_hasValidDoc || !m_treeArena.IsValid()) {
+  if (!m_hasValidDoc || m_treeArena == nullptr || !m_treeArena->IsValid()) {
+    CancelAsyncSearch();
     m_searchResults.clear();
+    UpdateSearchNavButtons();
     SetSearchStatusText(L"0 / 0");
-    LayoutCustomBar(GetParent(m_hSearchBox));
     return;
   }
 
-  if (forceRefresh || query != m_lastSearchQuery) {
-    m_lastSearchQuery = query;
-    m_searchResults.clear();
-    m_searchIndex = 0;
-    std::string queryUtf8;
-    if (TryUtf16ToUtf8(query, queryUtf8)) {
-      m_treeArena.SearchNodes(queryUtf8, m_searchResults);
+  if (!forceRefresh && query == m_lastSearchQuery) {
+    if (!m_searchResults.empty()) {
+      if (backwards) {
+        m_searchIndex = (m_searchIndex == 0) ? (m_searchResults.size() - 1)
+                                             : (m_searchIndex - 1);
+      } else {
+        m_searchIndex = (m_searchIndex + 1) % m_searchResults.size();
+      }
+      wchar_t statusBuf[64];
+      StringCchPrintfW(statusBuf, _countof(statusBuf), L"%zu / %zu",
+                       m_searchIndex + 1, m_searchResults.size());
+      SetSearchStatusText(statusBuf);
+      if (navigate) {
+        SelectNodeInTree(m_searchResults[m_searchIndex], true);
+      }
     }
-  } else if (!m_searchResults.empty()) {
-    if (backwards) {
-      m_searchIndex = (m_searchIndex == 0) ? (m_searchResults.size() - 1)
-                                           : (m_searchIndex - 1);
-    } else {
-      m_searchIndex = (m_searchIndex + 1) % m_searchResults.size();
-    }
-  }
-
-  if (m_searchResults.empty()) {
-    SetSearchStatusText(L"0 / 0");
-    LayoutCustomBar(GetParent(m_hSearchBox));
     return;
   }
 
-  wchar_t statusBuf[64];
-  StringCchPrintfW(statusBuf, _countof(statusBuf), L"%zu / %zu",
-                   m_searchIndex + 1, m_searchResults.size());
-  SetSearchStatusText(statusBuf);
-  LayoutCustomBar(GetParent(m_hSearchBox));
-
-  if (navigate) {
-    SelectNodeInTree(m_searchResults[m_searchIndex], true);
+  std::string queryUtf8;
+  if (!TryUtf16ToUtf8(query, queryUtf8)) {
+    CancelAsyncSearch();
+    m_searchResults.clear();
+    UpdateSearchNavButtons();
+    SetSearchStatusText(L"0 / 0");
+    return;
   }
+
+  if (m_treeArena->NodeCount() < kAsyncSearchNodeThreshold) {
+    CancelAsyncSearch();
+    std::vector<uint32_t> hits;
+    m_treeArena->SearchNodes(queryUtf8, hits, nullptr, 0);
+    ApplySearchResults(0, query, std::move(hits), navigate);
+    return;
+  }
+
+  // Large tree: dispatch to persistent background worker with cancellation token.
+  EnsureSearchWorkerStarted();
+  const uint64_t nextGen =
+      m_searchState->generation.fetch_add(1, std::memory_order_acq_rel) + 1;
+  {
+    std::lock_guard<std::mutex> lock(m_searchState->mtx);
+    m_searchState->notifyHwnd = hContainer;
+    m_searchState->pendingGen = nextGen;
+    m_searchState->pendingArena = m_treeArena;
+    m_searchState->pendingQueryUtf8 = std::move(queryUtf8);
+    m_searchState->pendingQueryW = query;
+    m_searchState->pendingNavigate = navigate;
+    m_searchState->hasPendingJob = true;
+    m_searchState->hasResult = false;
+  }
+  m_searchState->cv.notify_one();
+
+  m_lastSearchQuery = query;
+  m_searchResults.clear();
+  m_searchIndex = 0;
+  UpdateSearchNavButtons();
+  SetSearchStatusText(L"...");
 }
 
 void MyCFrame::ShowTreeContextMenu(HWND hTree, POINT screenPt) {
@@ -1230,8 +1420,8 @@ void MyCFrame::ShowTreeContextMenu(HWND hTree, POINT screenPt) {
     return;
 
   const bool hasNode =
-      (tvi.lParam > 0 && m_treeArena.IsValid() &&
-       static_cast<size_t>(tvi.lParam - 1) < m_treeArena.NodeCount());
+      (tvi.lParam > 0 && m_treeArena != nullptr && m_treeArena->IsValid() &&
+       static_cast<size_t>(tvi.lParam - 1) < m_treeArena->NodeCount());
   const uint32_t nodeIdx =
       hasNode ? static_cast<uint32_t>(tvi.lParam - 1) : kInvalidNodeIndex;
   const bool isErrorNode =
@@ -1260,18 +1450,18 @@ void MyCFrame::ShowTreeContextMenu(HWND hTree, POINT screenPt) {
   hMenu.reset();
 
   if (cmd == IDM_TV_COPY_KEY && hasNode) {
-    CopyTextToClipboard(hTree, utf8_to_utf16(m_treeArena.DisplayKey(nodeIdx)));
+    CopyTextToClipboard(hTree, utf8_to_utf16(m_treeArena->DisplayKey(nodeIdx)));
   } else if (cmd == IDM_TV_COPY_PATH && hasNode) {
-    const std::string ptr = m_treeArena.BuildJsonPointer(nodeIdx);
+    const std::string ptr = m_treeArena->BuildJsonPointer(nodeIdx);
     CopyTextToClipboard(hTree, utf8_to_utf16(ptr));
   } else if (cmd == IDM_TV_COPY_VALUE && isErrorNode) {
     CopyTextToClipboard(hTree, m_lastParseError);
   } else if (cmd == IDM_TV_COPY_VALUE && hasNode) {
-    const JsonTreeNode &node = m_treeArena.Node(nodeIdx);
+    const JsonTreeNode &node = m_treeArena->Node(nodeIdx);
     const std::string out =
         (node.kind == JsonNodeKind::kString)
             ? node.scalarText
-            : m_treeArena.SerializeSubtree(nodeIdx, 2, m_options.ensureAscii);
+            : m_treeArena->SerializeSubtree(nodeIdx, 2, m_options.ensureAscii);
     CopyTextToClipboard(hTree, utf8_to_utf16(out));
   } else if (cmd == IDM_TV_EXPAND_ALL) {
     bool hitLimit = false;
@@ -1319,6 +1509,7 @@ void MyCFrame::UpdateTreeView(HWND hwndView, bool isAutoSync) {
     KillTimer(hContainer, kSearchDebounceTimerId);
   }
 
+  CancelAsyncSearch();
   m_hWndLastView = hwndView;
   m_hasValidDoc = false;
   m_docOutdated = false;
@@ -1326,8 +1517,9 @@ void MyCFrame::UpdateTreeView(HWND hwndView, bool isAutoSync) {
   m_lastSearchQuery.clear();
   m_searchResults.clear();
   m_searchIndex = 0;
-  ClearDocCache();
-  m_treeArena.Clear();
+  m_treeArena.reset();
+  m_nodeToTreeItem.clear();
+  UpdateSearchNavButtons();
 
   const bool hasSearchQuery =
       (m_hSearchBox != nullptr && IsWindow(m_hSearchBox) &&
@@ -1387,13 +1579,13 @@ void MyCFrame::UpdateTreeView(HWND hwndView, bool isAutoSync) {
         }
       } else {
         std::string errUtf8;
-        if (m_treeArena.Parse(utf8Text, m_options.allowJson5, errUtf8)) {
+        auto arena = std::make_shared<JsonTreeArena>();
+        if (arena->Parse(utf8Text, m_options.allowJson5, errUtf8)) {
           m_hasValidDoc = true;
-          if (wText.size() <= kMaxCachedDocChars) {
-            BuildLineStarts(wText, m_cachedLineStarts);
-            m_cachedDocW = std::move(wText);
-          }
-          InsertJsonNode(m_hTreeView, TVI_ROOT, m_treeArena, 0);
+          m_treeArena = std::move(arena);
+          m_nodeToTreeItem.assign(m_treeArena->NodeCount(), nullptr);
+          InsertJsonNode(m_hTreeView, TVI_ROOT, *m_treeArena, 0,
+                         &m_nodeToTreeItem);
           HTREEITEM hRoot = TreeView_GetRoot(m_hTreeView);
           if (hRoot != nullptr)
             TreeView_Expand(m_hTreeView, hRoot, TVE_EXPAND);
@@ -3466,7 +3658,6 @@ void MyCFrame::OnEvents(HWND hwndView, UINT nEvent, LPARAM lParam) {
     const bool docModified = ((nEvent & (EVENT_CHANGE | EVENT_MODIFIED)) != 0);
     if (docSwitchedOrOpened) {
       m_hWndLastView = hwndView;
-      ClearDocCache();
     }
     const UiTheme::TreeAutoSyncAction treeAction =
         UiTheme::DecideTreeEventAction(barOpen, docSwitchedOrOpened,
@@ -3475,7 +3666,6 @@ void MyCFrame::OnEvents(HWND hwndView, UINT nEvent, LPARAM lParam) {
       m_docOutdated = true;
       ScheduleTreeViewSync();
     } else if (treeAction == UiTheme::TreeAutoSyncAction::kMarkOutdated) {
-      ClearDocCache();
       m_docOutdated = true;
       SetSearchStatusText(L"Outdated");
     }
@@ -3509,6 +3699,15 @@ LRESULT CALLBACK MyCFrame::CustomBarProc(HWND hwnd, UINT uMsg, WPARAM wParam,
     case WM_DESTROY:
       KillTimer(hwnd, kSearchDebounceTimerId);
       KillTimer(hwnd, kDocSyncTimerId);
+      if (pFrame != nullptr) {
+        pFrame->CancelAsyncSearch();
+        if (pFrame->m_searchState) {
+          std::lock_guard<std::mutex> lock(pFrame->m_searchState->mtx);
+          if (pFrame->m_searchState->notifyHwnd == hwnd) {
+            pFrame->m_searchState->notifyHwnd = nullptr;
+          }
+        }
+      }
       SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
       return 0;
     case WM_NCDESTROY:
@@ -3516,6 +3715,33 @@ LRESULT CALLBACK MyCFrame::CustomBarProc(HWND hwnd, UINT uMsg, WPARAM wParam,
       KillTimer(hwnd, kDocSyncTimerId);
       SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
       return DefWindowProcW(hwnd, uMsg, wParam, lParam);
+    case WM_APP_SEARCH_DONE: {
+      if (pFrame != nullptr && pFrame->m_searchState) {
+        uint64_t gen = 0;
+        std::wstring query;
+        std::vector<uint32_t> hits;
+        bool navigate = false;
+        bool ready = false;
+        {
+          std::lock_guard<std::mutex> lock(pFrame->m_searchState->mtx);
+          if (pFrame->m_searchState->hasResult &&
+              pFrame->m_searchState->resultGen ==
+                  pFrame->m_searchState->generation.load(
+                      std::memory_order_acquire)) {
+            gen = pFrame->m_searchState->resultGen;
+            query = std::move(pFrame->m_searchState->resultQueryW);
+            hits = std::move(pFrame->m_searchState->resultIndices);
+            navigate = pFrame->m_searchState->resultNavigate;
+            pFrame->m_searchState->hasResult = false;
+            ready = true;
+          }
+        }
+        if (ready) {
+          pFrame->ApplySearchResults(gen, query, std::move(hits), navigate);
+        }
+      }
+      return 0;
+    }
     case WM_COMMAND: {
       const WORD cmdId = LOWORD(wParam);
       if (cmdId == IDC_REFRESH_BUTTON) {
@@ -3547,7 +3773,17 @@ LRESULT CALLBACK MyCFrame::CustomBarProc(HWND hwnd, UINT uMsg, WPARAM wParam,
         return 0;
       }
       if (cmdId == IDC_TXT_SEARCH && HIWORD(wParam) == EN_CHANGE) {
-        SetTimer(hwnd, kSearchDebounceTimerId, kSearchDebounceMs, nullptr);
+        if (pFrame != nullptr &&
+            pFrame->IsImeComposing(pFrame->m_hSearchBox)) {
+          KillTimer(hwnd, kSearchDebounceTimerId);
+          return 0;
+        }
+        const bool isLarge =
+            (pFrame != nullptr && pFrame->m_treeArena != nullptr &&
+             pFrame->m_treeArena->NodeCount() >= kAsyncSearchNodeThreshold);
+        SetTimer(hwnd, kSearchDebounceTimerId,
+                 isLarge ? kLargeTreeSearchDebounceMs : kSearchDebounceMs,
+                 nullptr);
         return 0;
       }
       break;
@@ -3563,7 +3799,8 @@ LRESULT CALLBACK MyCFrame::CustomBarProc(HWND hwnd, UINT uMsg, WPARAM wParam,
       }
       if (wParam == kSearchDebounceTimerId) {
         KillTimer(hwnd, kSearchDebounceTimerId);
-        if (pFrame != nullptr) {
+        if (pFrame != nullptr &&
+            !pFrame->IsImeComposing(pFrame->m_hSearchBox)) {
           pFrame->ExecuteSearch(true, false, true);
         }
         return 0;
@@ -3751,13 +3988,14 @@ LRESULT CALLBACK MyCFrame::CustomBarProc(HWND hwnd, UINT uMsg, WPARAM wParam,
               tvi.mask = TVIF_PARAM;
               if (TreeView_GetItem(hTree, &tvi)) {
                 std::wstring itemText;
-                if (tvi.lParam > 0 && pFrame->m_treeArena.IsValid() &&
+                if (tvi.lParam > 0 && pFrame->m_treeArena != nullptr &&
+                    pFrame->m_treeArena->IsValid() &&
                     static_cast<size_t>(tvi.lParam - 1) <
-                        pFrame->m_treeArena.NodeCount()) {
+                        pFrame->m_treeArena->NodeCount()) {
                   const uint32_t nodeIdx =
                       static_cast<uint32_t>(tvi.lParam - 1);
                   itemText = utf8_to_utf16(
-                      pFrame->m_treeArena.FormatNodeLabelUtf8(nodeIdx));
+                      pFrame->m_treeArena->FormatNodeLabelUtf8(nodeIdx));
                   if (!itemText.empty()) {
                     CleanStringW(&itemText[0]);
                   }
@@ -3821,7 +4059,8 @@ LRESULT CALLBACK MyCFrame::CustomBarProc(HWND hwnd, UINT uMsg, WPARAM wParam,
         if (lpnmhdr->code == TVN_ITEMEXPANDINGW) {
           LPNMTREEVIEWW pnmtv = reinterpret_cast<LPNMTREEVIEWW>(lParam);
           if (pnmtv->action == TVE_EXPAND && pFrame != nullptr &&
-              pFrame->m_treeArena.IsValid()) {
+              pFrame->m_treeArena != nullptr &&
+              pFrame->m_treeArena->IsValid()) {
             HTREEITEM hItem = pnmtv->itemNew.hItem;
             HWND hTree = lpnmhdr->hwndFrom;
             if (TreeView_GetChild(hTree, hItem) == nullptr) {
@@ -3831,13 +4070,14 @@ LRESULT CALLBACK MyCFrame::CustomBarProc(HWND hwnd, UINT uMsg, WPARAM wParam,
               if (TreeView_GetItem(hTree, &tvi) && tvi.lParam > 0) {
                 const uint32_t nodeIdx =
                     static_cast<uint32_t>(tvi.lParam - 1);
-                if (nodeIdx < pFrame->m_treeArena.NodeCount()) {
-                  const JsonTreeNode &node = pFrame->m_treeArena.Node(nodeIdx);
+                if (nodeIdx < pFrame->m_treeArena->NodeCount()) {
+                  const JsonTreeNode &node = pFrame->m_treeArena->Node(nodeIdx);
                   RedrawGuard guard(hTree, nullptr);
                   uint32_t ch = node.firstChild;
                   while (ch != kInvalidNodeIndex) {
-                    InsertJsonNode(hTree, hItem, pFrame->m_treeArena, ch);
-                    ch = pFrame->m_treeArena.Node(ch).nextSibling;
+                    InsertJsonNode(hTree, hItem, *pFrame->m_treeArena, ch,
+                                   &pFrame->m_nodeToTreeItem);
+                    ch = pFrame->m_treeArena->Node(ch).nextSibling;
                   }
                 }
               }
@@ -3857,16 +4097,16 @@ LRESULT CALLBACK MyCFrame::CustomBarProc(HWND hwnd, UINT uMsg, WPARAM wParam,
         } else if (lpnmhdr->code == TVN_SELCHANGEDW && pFrame != nullptr &&
                    !pFrame->m_bProgrammaticSelect &&
                    !pFrame->m_pendingDocSync &&
-                   pFrame->m_treeArena.IsValid()) {
+                   pFrame->m_treeArena != nullptr &&
+                   pFrame->m_treeArena->IsValid()) {
           LPNMTREEVIEWW pnmtv = reinterpret_cast<LPNMTREEVIEWW>(lParam);
           if (pnmtv->itemNew.lParam > 0) {
             const uint32_t nodeIdx =
                 static_cast<uint32_t>(pnmtv->itemNew.lParam - 1);
-            if (nodeIdx < pFrame->m_treeArena.NodeCount() &&
+            if (nodeIdx < pFrame->m_treeArena->NodeCount() &&
                 pFrame->m_hWndLastView != nullptr &&
                 IsWindow(pFrame->m_hWndLastView)) {
-              pFrame->JumpToPath(pFrame->m_hWndLastView,
-                                 pFrame->m_treeArena.BuildJsonPointer(nodeIdx));
+              pFrame->JumpToNode(pFrame->m_hWndLastView, nodeIdx);
             }
           }
         }

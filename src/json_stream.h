@@ -2,6 +2,7 @@
 
 #include "jsonl_utils.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -56,6 +57,12 @@ struct JsonTreeNode {
   uint32_t childCount = 0;
   std::string key;        // 对象键名（允许 ""）或数组下标字符串
   std::string scalarText; // 字符串原文或数字/布尔/null 文本
+
+  static constexpr uint32_t kInvalidSourceLine = UINT32_MAX;
+  uint32_t srcLine = kInvalidSourceLine;
+  uint32_t srcColStart = 0;
+  uint32_t srcColEnd = 0;
+  bool HasSourcePos() const noexcept { return srcLine != kInvalidSourceLine; }
 };
 
 /**
@@ -82,6 +89,10 @@ public:
                                bool ensureAscii = false) const;
   void SearchNodes(std::string_view queryUtf8,
                    std::vector<uint32_t> &outIndices) const;
+  bool SearchNodes(std::string_view queryUtf8,
+                   std::vector<uint32_t> &outIndices,
+                   const std::atomic<uint64_t> *cancelGen,
+                   uint64_t expectedGen) const;
 
 private:
   std::vector<JsonTreeNode> nodes_;

@@ -5,6 +5,7 @@
 #include <cctype>
 #include <charconv>
 #include <cmath>
+#include <cstring>
 #include <nlohmann/json.hpp>
 
 namespace {
@@ -196,30 +197,80 @@ unsigned char AsciiLowerByte(unsigned char c) noexcept {
                                 : c;
 }
 
-bool ContainsCaseInsensitiveUtf8(std::string_view haystack,
-                                  std::string_view needleLower) noexcept {
-  if (needleLower.empty())
+bool IsAsciiAlpha(unsigned char c) noexcept {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+bool ContainsAsciiNoSpace(std::string_view haystack,
+                          std::string_view needleLower) noexcept {
+  const size_t nLen = needleLower.size();
+  if (nLen == 0)
     return true;
-  if (needleLower.size() > haystack.size())
+  if (nLen > haystack.size())
     return false;
-  const size_t limit = haystack.size() - needleLower.size();
+  const char *h = haystack.data();
+  const char *n = needleLower.data();
+  const size_t limit = haystack.size() - nLen;
+  const unsigned char c0 = static_cast<unsigned char>(n[0]);
+  const bool c0Alpha = (c0 >= 'a' && c0 <= 'z');
+
+  if (!c0Alpha) {
+    size_t i = 0;
+    while (i <= limit) {
+      const void *hit = std::memchr(h + i, c0, limit - i + 1);
+      if (hit == nullptr)
+        return false;
+      const size_t pos = static_cast<size_t>(static_cast<const char *>(hit) - h);
+      size_t j = 1;
+      while (j < nLen &&
+             AsciiLowerByte(static_cast<unsigned char>(h[pos + j])) ==
+                 static_cast<unsigned char>(n[j])) {
+        ++j;
+      }
+      if (j == nLen)
+        return true;
+      i = pos + 1;
+    }
+    return false;
+  }
+
   for (size_t i = 0; i <= limit; ++i) {
-    size_t j = 0;
-    while (j < needleLower.size() &&
-           AsciiLowerByte(static_cast<unsigned char>(haystack[i + j])) ==
-               static_cast<unsigned char>(needleLower[j])) {
+    if (static_cast<unsigned char>(h[i] | 0x20) != c0)
+      continue;
+    size_t j = 1;
+    while (j < nLen &&
+           AsciiLowerByte(static_cast<unsigned char>(h[i + j])) ==
+               static_cast<unsigned char>(n[j])) {
       ++j;
     }
-    if (j == needleLower.size())
+    if (j == nLen)
       return true;
   }
   return false;
 }
 
-bool ContainsCaseInsensitiveWithSpaceNorm(
-    std::string_view haystack, std::string_view needleLower) noexcept {
+bool ContainsCaseInsensitiveUtf8(std::string_view haystack,
+                                 std::string_view needleLower,
+                                 bool hasAsciiAlpha) noexcept {
+  if (!hasAsciiAlpha) {
+    return haystack.find(needleLower) != std::string_view::npos;
+  }
+  return ContainsAsciiNoSpace(haystack, needleLower);
+}
+
+bool ContainsQuery(std::string_view haystack, std::string_view needleLower,
+                   bool hasAsciiAlpha, bool hasSpace,
+                   bool normalizeSpace) noexcept {
   if (needleLower.empty())
     return true;
+  if (!hasSpace) {
+    return ContainsCaseInsensitiveUtf8(haystack, needleLower, hasAsciiAlpha);
+  }
+  if (!normalizeSpace) {
+    return hasAsciiAlpha ? ContainsAsciiNoSpace(haystack, needleLower)
+                         : (haystack.find(needleLower) !=
+                            std::string_view::npos);
+  }
   if (needleLower.size() > haystack.size())
     return false;
   auto norm = [](unsigned char c) noexcept -> unsigned char {
@@ -227,15 +278,16 @@ bool ContainsCaseInsensitiveWithSpaceNorm(
       return ' ';
     return AsciiLowerByte(c);
   };
-  const size_t limit = haystack.size() - needleLower.size();
+  const size_t nLen = needleLower.size();
+  const size_t limit = haystack.size() - nLen;
   for (size_t i = 0; i <= limit; ++i) {
     size_t j = 0;
-    while (j < needleLower.size() &&
+    while (j < nLen &&
            norm(static_cast<unsigned char>(haystack[i + j])) ==
                static_cast<unsigned char>(needleLower[j])) {
       ++j;
     }
-    if (j == needleLower.size())
+    if (j == nLen)
       return true;
   }
   return false;
@@ -247,6 +299,348 @@ std::string LowerAsciiInUtf8(std::string_view s) {
     ch = static_cast<char>(AsciiLowerByte(static_cast<unsigned char>(ch)));
   }
   return out;
+}
+
+struct Utf8PosScanner {
+  const char *p = nullptr;
+  const char *end = nullptr;
+  uint32_t line = 0;
+  uint32_t col = 0;
+
+  explicit Utf8PosScanner(std::string_view s) noexcept
+      : p(s.data()), end(s.data() + s.size()) {}
+
+  void Advance() noexcept {
+    if (p >= end)
+      return;
+    const unsigned char c = static_cast<unsigned char>(*p);
+    if (c == '\r') {
+      ++p;
+      if (p < end && *p == '\n')
+        ++p;
+      ++line;
+      col = 0;
+    } else if (c == '\n') {
+      ++p;
+      ++line;
+      col = 0;
+    } else if (c < 0x80) {
+      ++p;
+      ++col;
+    } else if ((c & 0xC0) != 0x80) {
+      ++p;
+      col += ((c & 0xF8) == 0xF0) ? 2u : 1u;
+      while (p < end && (static_cast<unsigned char>(*p) & 0xC0) == 0x80) {
+        ++p;
+      }
+    } else {
+      ++p;
+    }
+  }
+
+  void SkipTrivia() noexcept {
+    while (p < end) {
+      const unsigned char c = static_cast<unsigned char>(*p);
+      if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' ||
+          c == '\f') {
+        Advance();
+        continue;
+      }
+      if (c == 0xC2 && p + 1 < end &&
+          static_cast<unsigned char>(p[1]) == 0xA0) {
+        p += 2;
+        ++col;
+        continue;
+      }
+      if (c == '/' && p + 1 < end) {
+        if (p[1] == '/') {
+          p += 2;
+          col += 2;
+          while (p < end && *p != '\n' && *p != '\r') {
+            Advance();
+          }
+          continue;
+        }
+        if (p[1] == '*') {
+          p += 2;
+          col += 2;
+          while (p < end) {
+            if (p[0] == '*' && p + 1 < end && p[1] == '/') {
+              p += 2;
+              col += 2;
+              break;
+            }
+            Advance();
+          }
+          continue;
+        }
+      }
+      break;
+    }
+  }
+
+  bool SkipQuotedString() noexcept {
+    if (p >= end || (*p != '"' && *p != '\''))
+      return false;
+    const char quote = *p;
+    Advance();
+    while (p < end) {
+      if (*p == '\\') {
+        Advance();
+        if (p < end)
+          Advance();
+        continue;
+      }
+      if (*p == quote) {
+        Advance();
+        return true;
+      }
+      Advance();
+    }
+    return false;
+  }
+
+  bool SkipBareKey() noexcept {
+    const char *start = p;
+    while (p < end) {
+      const unsigned char c = static_cast<unsigned char>(*p);
+      if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' ||
+          c == '\f' || c == ':' || c == ',' || c == '{' || c == '}' ||
+          c == '[' || c == ']' || c == '"' || c == '\'') {
+        break;
+      }
+      if (c == 0xC2 && p + 1 < end &&
+          static_cast<unsigned char>(p[1]) == 0xA0) {
+        break;
+      }
+      if (c == '/' && p + 1 < end && (p[1] == '/' || p[1] == '*')) {
+        break;
+      }
+      Advance();
+    }
+    return p != start;
+  }
+
+  void SkipPrimitive() noexcept {
+    while (p < end) {
+      const unsigned char c = static_cast<unsigned char>(*p);
+      if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' ||
+          c == '\f' || c == ',' || c == ']' || c == '}') {
+        break;
+      }
+      if (c == 0xC2 && p + 1 < end &&
+          static_cast<unsigned char>(p[1]) == 0xA0) {
+        break;
+      }
+      if (c == '/' && p + 1 < end && (p[1] == '/' || p[1] == '*')) {
+        break;
+      }
+      Advance();
+    }
+  }
+};
+
+void ScanValuePositions(Utf8PosScanner &sc, std::vector<JsonTreeNode> &nodes,
+                        uint32_t rootNodeIdx) {
+  if (rootNodeIdx >= nodes.size())
+    return;
+
+  struct ScanFrame {
+    uint32_t containerIdx = kInvalidNodeIndex;
+    uint32_t nextChildIdx = kInvalidNodeIndex;
+    bool isArray = false;
+  };
+
+  auto assignPos = [&](uint32_t idx, uint32_t line, uint32_t colStart,
+                       uint32_t colEnd) noexcept {
+    nodes[idx].srcLine = line;
+    nodes[idx].srcColStart = colStart;
+    nodes[idx].srcColEnd = colEnd;
+  };
+
+  std::vector<ScanFrame> stack;
+  uint32_t currentNode = rootNodeIdx;
+  bool expectValue = true;
+
+  for (;;) {
+    if (expectValue) {
+      sc.SkipTrivia();
+      if (sc.p >= sc.end || currentNode >= nodes.size())
+        return;
+
+      const uint32_t startLine = sc.line;
+      const uint32_t startCol = sc.col;
+      const char ch = *sc.p;
+      const JsonTreeNode &node = nodes[currentNode];
+      const bool shouldRecordValuePos = node.isRoot || node.isArrayElement;
+
+      if (ch == '{' && node.kind == JsonNodeKind::kObject) {
+        if (shouldRecordValuePos)
+          assignPos(currentNode, startLine, startCol, startCol + 1);
+        sc.Advance();
+        stack.push_back({currentNode, node.firstChild, false});
+        expectValue = false;
+      } else if (ch == '[' && node.kind == JsonNodeKind::kArray) {
+        if (shouldRecordValuePos)
+          assignPos(currentNode, startLine, startCol, startCol + 1);
+        sc.Advance();
+        stack.push_back({currentNode, node.firstChild, true});
+        expectValue = false;
+      } else if (ch == '"' || ch == '\'') {
+        if (!sc.SkipQuotedString())
+          return;
+        if (shouldRecordValuePos) {
+          const uint32_t endCol = (sc.line == startLine) ? sc.col : startCol;
+          assignPos(currentNode, startLine, startCol, endCol);
+        }
+        expectValue = false;
+      } else {
+        sc.SkipPrimitive();
+        if (shouldRecordValuePos) {
+          const uint32_t endCol = (sc.line == startLine) ? sc.col : startCol;
+          assignPos(currentNode, startLine, startCol, endCol);
+        }
+        expectValue = false;
+      }
+      continue;
+    }
+
+    if (stack.empty())
+      return;
+
+    ScanFrame &top = stack.back();
+    sc.SkipTrivia();
+    if (sc.p >= sc.end)
+      return;
+
+    if (!top.isArray) {
+      if (*sc.p == '}') {
+        sc.Advance();
+        stack.pop_back();
+        continue;
+      }
+      if (*sc.p == ',') {
+        sc.Advance();
+        sc.SkipTrivia();
+        if (sc.p >= sc.end)
+          return;
+        if (*sc.p == '}') {
+          sc.Advance();
+          stack.pop_back();
+          continue;
+        }
+      }
+      if (top.nextChildIdx == kInvalidNodeIndex ||
+          top.nextChildIdx >= nodes.size()) {
+        return;
+      }
+      const uint32_t keyLine = sc.line;
+      const uint32_t keyColStart = sc.col;
+      bool keyOk = false;
+      if (*sc.p == '"' || *sc.p == '\'') {
+        keyOk = sc.SkipQuotedString();
+      } else {
+        keyOk = sc.SkipBareKey();
+      }
+      if (!keyOk)
+        return;
+      const uint32_t keyColEnd = (sc.line == keyLine) ? sc.col : keyColStart;
+      assignPos(top.nextChildIdx, keyLine, keyColStart, keyColEnd);
+
+      sc.SkipTrivia();
+      if (sc.p >= sc.end || *sc.p != ':')
+        return;
+      sc.Advance();
+
+      currentNode = top.nextChildIdx;
+      top.nextChildIdx = nodes[currentNode].nextSibling;
+      expectValue = true;
+    } else {
+      if (*sc.p == ']') {
+        sc.Advance();
+        stack.pop_back();
+        continue;
+      }
+      if (*sc.p == ',') {
+        sc.Advance();
+        sc.SkipTrivia();
+        if (sc.p >= sc.end)
+          return;
+        if (*sc.p == ']') {
+          sc.Advance();
+          stack.pop_back();
+          continue;
+        }
+      }
+      if (top.nextChildIdx == kInvalidNodeIndex ||
+          top.nextChildIdx >= nodes.size()) {
+        return;
+      }
+      currentNode = top.nextChildIdx;
+      top.nextChildIdx = nodes[currentNode].nextSibling;
+      expectValue = true;
+    }
+  }
+}
+
+void PopulateSingleDocPositions(std::string_view rawUtf8, size_t bomLen,
+                                std::vector<JsonTreeNode> &nodes) {
+  if (nodes.empty())
+    return;
+  Utf8PosScanner sc(rawUtf8);
+  if (bomLen > 0) {
+    sc.p += bomLen;
+    sc.col = 1;
+  }
+  ScanValuePositions(sc, nodes, 0);
+}
+
+void PopulateJsonLinesPositions(std::string_view rawUtf8, size_t bomLen,
+                                bool allowJson5,
+                                std::vector<JsonTreeNode> &nodes) {
+  if (nodes.empty())
+    return;
+  nodes[0].srcLine = 0;
+  nodes[0].srcColStart = 0;
+  nodes[0].srcColEnd = 0;
+
+  uint32_t chIdx = nodes[0].firstChild;
+  uint32_t physLine = 0;
+  size_t pos = 0;
+  const size_t n = rawUtf8.size();
+
+  while (pos < n && chIdx != kInvalidNodeIndex && chIdx < nodes.size()) {
+    size_t lineEnd = pos;
+    while (lineEnd < n && rawUtf8[lineEnd] != '\n' && rawUtf8[lineEnd] != '\r')
+      ++lineEnd;
+
+    std::string_view line = rawUtf8.substr(pos, lineEnd - pos);
+    size_t lineBom = 0;
+    if (physLine == 0 && bomLen > 0 && line.size() >= bomLen) {
+      lineBom = bomLen;
+      line.remove_prefix(bomLen);
+    }
+
+    if (!IsBlankOrCommentOnly(line, allowJson5)) {
+      Utf8PosScanner sc(line);
+      sc.line = physLine;
+      sc.col = (lineBom > 0) ? 1u : 0u;
+      ScanValuePositions(sc, nodes, chIdx);
+      chIdx = nodes[chIdx].nextSibling;
+    }
+
+    if (lineEnd < n) {
+      if (rawUtf8[lineEnd] == '\r' && lineEnd + 1 < n &&
+          rawUtf8[lineEnd + 1] == '\n') {
+        pos = lineEnd + 2;
+      } else {
+        pos = lineEnd + 1;
+      }
+      ++physLine;
+    } else {
+      break;
+    }
+  }
 }
 
 std::string_view ExtractLeadingComments(std::string_view raw,
@@ -854,6 +1248,7 @@ bool JsonTreeArena::Parse(std::string_view rawUtf8, bool allowJson5,
   // Fast path: strict JSON
   std::string firstErr;
   if (trySingleDoc(body, /*ignoreComments=*/false, firstErr)) {
+    PopulateSingleDocPositions(rawUtf8, bom, nodes_);
     valid_ = true;
     return true;
   }
@@ -863,6 +1258,7 @@ bool JsonTreeArena::Parse(std::string_view rawUtf8, bool allowJson5,
     std::string converted = ConvertJson5ToJson(body);
     std::string j5Err;
     if (trySingleDoc(converted, /*ignoreComments=*/true, j5Err)) {
+      PopulateSingleDocPositions(rawUtf8, bom, nodes_);
       valid_ = true;
       return true;
     }
@@ -924,6 +1320,7 @@ bool JsonTreeArena::Parse(std::string_view rawUtf8, bool allowJson5,
     }
 
     if (jsonlOk && validLines > 1) {
+      PopulateJsonLinesPositions(rawUtf8, bom, allowJson5, nodes_);
       valid_ = true;
       is_json_lines_ = true;
       return true;
@@ -1083,15 +1480,48 @@ std::string JsonTreeArena::SerializeSubtree(uint32_t nodeIdx, int indentSpaces,
 
 void JsonTreeArena::SearchNodes(std::string_view queryUtf8,
                                 std::vector<uint32_t> &outIndices) const {
+  (void)SearchNodes(queryUtf8, outIndices, nullptr, 0);
+}
+
+bool JsonTreeArena::SearchNodes(std::string_view queryUtf8,
+                                std::vector<uint32_t> &outIndices,
+                                const std::atomic<uint64_t> *cancelGen,
+                                uint64_t expectedGen) const {
   outIndices.clear();
+  if (cancelGen != nullptr &&
+      cancelGen->load(std::memory_order_acquire) != expectedGen) {
+    return false;
+  }
   if (!valid_ || nodes_.empty() || queryUtf8.empty())
-    return;
+    return true;
 
   const std::string qLower = LowerAsciiInUtf8(queryUtf8);
+  bool hasAsciiAlpha = false;
+  bool hasSpace = false;
+  bool hasContainerPunct = false;
+  for (unsigned char c : qLower) {
+    if (IsAsciiAlpha(c))
+      hasAsciiAlpha = true;
+    if (c == ' ')
+      hasSpace = true;
+    if (c == '{' || c == '}' || c == '[' || c == ']' || c == ' ')
+      hasContainerPunct = true;
+  }
+
+  std::string scratch;
+  char arrBuf[32];
   std::vector<uint32_t> stack;
+  stack.reserve(64);
   stack.push_back(0);
+  size_t visited = 0;
 
   while (!stack.empty()) {
+    if (cancelGen != nullptr && ((++visited & 0xFFu) == 0) &&
+        cancelGen->load(std::memory_order_acquire) != expectedGen) {
+      outIndices.clear();
+      return false;
+    }
+
     const uint32_t idx = stack.back();
     stack.pop_back();
     const JsonTreeNode &n = nodes_[idx];
@@ -1099,34 +1529,72 @@ void JsonTreeArena::SearchNodes(std::string_view queryUtf8,
     bool matched = false;
     if (n.isRoot) {
       if (n.kind == JsonNodeKind::kObject) {
-        matched = ContainsCaseInsensitiveUtf8("json { }", qLower);
+        matched = hasContainerPunct &&
+                  ContainsQuery("json { }", qLower, hasAsciiAlpha, hasSpace,
+                                false);
+        if (!matched && !hasContainerPunct) {
+          matched = ContainsQuery("json", qLower, hasAsciiAlpha, hasSpace,
+                                  false);
+        }
       } else if (n.kind == JsonNodeKind::kArray) {
-        matched = ContainsCaseInsensitiveUtf8("json [ ]", qLower);
+        matched = hasContainerPunct &&
+                  ContainsQuery("json [ ]", qLower, hasAsciiAlpha, hasSpace,
+                                false);
+        if (!matched && !hasContainerPunct) {
+          matched = ContainsQuery("json", qLower, hasAsciiAlpha, hasSpace,
+                                  false);
+        }
       } else {
-        matched = ContainsCaseInsensitiveWithSpaceNorm(n.scalarText, qLower);
+        matched = ContainsQuery(n.scalarText, qLower, hasAsciiAlpha, hasSpace,
+                                true);
+      }
+    } else if (n.isArrayElement) {
+      if (hasContainerPunct ||
+          (qLower[0] >= '0' && qLower[0] <= '9')) {
+        size_t len = 0;
+        arrBuf[len++] = '[';
+        const size_t kLen =
+            (std::min)(n.key.size(), sizeof(arrBuf) - 8);
+        std::memcpy(arrBuf + len, n.key.data(), kLen);
+        len += kLen;
+        arrBuf[len++] = ']';
+        if (n.kind == JsonNodeKind::kObject) {
+          std::memcpy(arrBuf + len, " { }", 4);
+          len += 4;
+        } else if (n.kind == JsonNodeKind::kArray) {
+          std::memcpy(arrBuf + len, " [ ]", 4);
+          len += 4;
+        }
+        matched = ContainsQuery(std::string_view(arrBuf, len), qLower,
+                                hasAsciiAlpha, hasSpace, false);
+      }
+      if (!matched && n.kind != JsonNodeKind::kObject &&
+          n.kind != JsonNodeKind::kArray) {
+        matched = ContainsQuery(n.scalarText, qLower, hasAsciiAlpha, hasSpace,
+                                true);
       }
     } else {
-      if (n.isArrayElement) {
-        std::string arrKey = "[" + n.key + "]";
-        if (ContainsCaseInsensitiveUtf8(arrKey, qLower)) {
-          matched = true;
-        } else if (n.kind == JsonNodeKind::kObject) {
-          matched = ContainsCaseInsensitiveUtf8(arrKey + " { }", qLower);
-        } else if (n.kind == JsonNodeKind::kArray) {
-          matched = ContainsCaseInsensitiveUtf8(arrKey + " [ ]", qLower);
-        } else if (ContainsCaseInsensitiveWithSpaceNorm(n.scalarText, qLower)) {
-          matched = true;
+      if (ContainsQuery(n.key, qLower, hasAsciiAlpha, hasSpace, true)) {
+        matched = true;
+      } else if (n.kind == JsonNodeKind::kObject) {
+        if (hasContainerPunct) {
+          scratch.clear();
+          scratch.append(n.key);
+          scratch.append(" { }");
+          matched = ContainsQuery(scratch, qLower, hasAsciiAlpha, hasSpace,
+                                  false);
+        }
+      } else if (n.kind == JsonNodeKind::kArray) {
+        if (hasContainerPunct) {
+          scratch.clear();
+          scratch.append(n.key);
+          scratch.append(" [ ]");
+          matched = ContainsQuery(scratch, qLower, hasAsciiAlpha, hasSpace,
+                                  false);
         }
       } else {
-        if (ContainsCaseInsensitiveWithSpaceNorm(n.key, qLower)) {
-          matched = true;
-        } else if (n.kind == JsonNodeKind::kObject) {
-          matched = ContainsCaseInsensitiveUtf8(n.key + " { }", qLower);
-        } else if (n.kind == JsonNodeKind::kArray) {
-          matched = ContainsCaseInsensitiveUtf8(n.key + " [ ]", qLower);
-        } else if (ContainsCaseInsensitiveWithSpaceNorm(n.scalarText, qLower)) {
-          matched = true;
-        }
+        matched = ContainsQuery(n.scalarText, qLower, hasAsciiAlpha, hasSpace,
+                                true);
       }
     }
 
@@ -1145,4 +1613,5 @@ void JsonTreeArena::SearchNodes(std::string_view queryUtf8,
       std::reverse(stack.begin() + static_cast<ptrdiff_t>(base), stack.end());
     }
   }
+  return true;
 }

@@ -1,5 +1,7 @@
 #include "json_stream.h"
 
+#include <atomic>
+#include <chrono>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 #include <string>
@@ -157,4 +159,213 @@ TEST(JsonStreamTest, SearchMatchesKeysLongValuesAndJsonLines) {
   arena.SearchNodes("b", hits);
   ASSERT_EQ(hits.size(), 1u);
   EXPECT_EQ(arena.BuildJsonPointer(hits[0]), "/1/b");
+}
+
+TEST(JsonStreamTest, NodeSourcePositionsTrackJsonJson5JsonlDuplicatesAndUtf16Cols) {
+  // Line 0: {
+  // Line 1:   "zh": "中文",
+  // Line 2:   "emoji": "🚀",
+  // Line 3:   "": 1,
+  // Line 4:   "dup": 10,
+  // Line 5:   "dup": 20,
+  // Line 6:   "arr": [
+  // Line 7:     "hi🚀x",
+  // Line 8:     123
+  // Line 9:   ]
+  // Line 10: }
+  const std::string doc =
+      "{\n"
+      "  \"zh\": \"\xE4\xB8\xAD\xE6\x96\x87\",\n"
+      "  \"emoji\": \"\xF0\x9F\x9A\x80\",\n"
+      "  \"\": 1,\n"
+      "  \"dup\": 10,\n"
+      "  \"dup\": 20,\n"
+      "  \"arr\": [\n"
+      "    \"hi\xF0\x9F\x9A\x80x\",\n"
+      "    123\n"
+      "  ]\n"
+      "}";
+  JsonTreeArena arena;
+  std::string err;
+  ASSERT_TRUE(arena.Parse(doc, false, err)) << err;
+
+  uint32_t ch = arena.Node(0).firstChild;
+  ASSERT_NE(ch, kInvalidNodeIndex);
+  // "zh"
+  EXPECT_TRUE(arena.Node(ch).HasSourcePos());
+  EXPECT_EQ(arena.Node(ch).srcLine, 1u);
+  EXPECT_EQ(arena.Node(ch).srcColStart, 2u);
+  EXPECT_EQ(arena.Node(ch).srcColEnd, 6u);
+  // "emoji"
+  ch = arena.Node(ch).nextSibling;
+  ASSERT_NE(ch, kInvalidNodeIndex);
+  EXPECT_EQ(arena.Node(ch).srcLine, 2u);
+  EXPECT_EQ(arena.Node(ch).srcColStart, 2u);
+  EXPECT_EQ(arena.Node(ch).srcColEnd, 9u);
+  // ""
+  ch = arena.Node(ch).nextSibling;
+  ASSERT_NE(ch, kInvalidNodeIndex);
+  EXPECT_EQ(arena.Node(ch).srcLine, 3u);
+  EXPECT_EQ(arena.Node(ch).srcColStart, 2u);
+  EXPECT_EQ(arena.Node(ch).srcColEnd, 4u);
+  // first "dup"
+  ch = arena.Node(ch).nextSibling;
+  ASSERT_NE(ch, kInvalidNodeIndex);
+  EXPECT_EQ(arena.Node(ch).srcLine, 4u);
+  EXPECT_EQ(arena.Node(ch).srcColStart, 2u);
+  EXPECT_EQ(arena.Node(ch).srcColEnd, 7u);
+  // second "dup" (must keep distinct line number!)
+  ch = arena.Node(ch).nextSibling;
+  ASSERT_NE(ch, kInvalidNodeIndex);
+  EXPECT_EQ(arena.Node(ch).srcLine, 5u);
+  EXPECT_EQ(arena.Node(ch).srcColStart, 2u);
+  EXPECT_EQ(arena.Node(ch).srcColEnd, 7u);
+  // "arr"
+  ch = arena.Node(ch).nextSibling;
+  ASSERT_NE(ch, kInvalidNodeIndex);
+  EXPECT_EQ(arena.Node(ch).srcLine, 6u);
+  EXPECT_EQ(arena.Node(ch).srcColStart, 2u);
+  EXPECT_EQ(arena.Node(ch).srcColEnd, 7u);
+  const uint32_t arr0 = arena.Node(ch).firstChild;
+  ASSERT_NE(arr0, kInvalidNodeIndex);
+  // "hi🚀x" -> 1(") + 2(hi) + 2(🚀 UTF-16 surrogate pair) + 1(x) + 1(") = 7 cols
+  EXPECT_EQ(arena.Node(arr0).srcLine, 7u);
+  EXPECT_EQ(arena.Node(arr0).srcColStart, 4u);
+  EXPECT_EQ(arena.Node(arr0).srcColEnd, 11u);
+  const uint32_t arr1 = arena.Node(arr0).nextSibling;
+  ASSERT_NE(arr1, kInvalidNodeIndex);
+  EXPECT_EQ(arena.Node(arr1).srcLine, 8u);
+  EXPECT_EQ(arena.Node(arr1).srcColStart, 4u);
+  EXPECT_EQ(arena.Node(arr1).srcColEnd, 7u);
+
+  // UTF-8 BOM shifts line 0 col by 1 UTF-16 unit
+  const std::string bomDoc = "\xEF\xBB\xBF{\"k\": 1}";
+  ASSERT_TRUE(arena.Parse(bomDoc, false, err)) << err;
+  const uint32_t kNode = arena.Node(0).firstChild;
+  ASSERT_NE(kNode, kInvalidNodeIndex);
+  EXPECT_EQ(arena.Node(kNode).srcLine, 0u);
+  EXPECT_EQ(arena.Node(kNode).srcColStart, 2u);
+  EXPECT_EQ(arena.Node(kNode).srcColEnd, 5u);
+
+  // JSON5: line comment, multi-line block comment, bare key, single-quoted key, trailing comma
+  const std::string json5 =
+      "{\n"
+      "  // comment\n"
+      "  /* line2\n"
+      "     line3 */\n"
+      "  bareKey: 1,\n"
+      "  'sq': 'val',\n"
+      "}";
+  ASSERT_TRUE(arena.Parse(json5, true, err)) << err;
+  const uint32_t bare = arena.Node(0).firstChild;
+  ASSERT_NE(bare, kInvalidNodeIndex);
+  EXPECT_EQ(arena.Node(bare).srcLine, 4u);
+  EXPECT_EQ(arena.Node(bare).srcColStart, 2u);
+  EXPECT_EQ(arena.Node(bare).srcColEnd, 9u);
+  const uint32_t sq = arena.Node(bare).nextSibling;
+  ASSERT_NE(sq, kInvalidNodeIndex);
+  EXPECT_EQ(arena.Node(sq).srcLine, 5u);
+  EXPECT_EQ(arena.Node(sq).srcColStart, 2u);
+  EXPECT_EQ(arena.Node(sq).srcColEnd, 6u);
+
+  // JSONL: blank & comment lines must keep real physical line numbers
+  const std::string jsonl =
+      "// header comment\n"
+      "\n"
+      "{\"first\": 1}\n"
+      "  // mid comment\n"
+      "{\"second\": 2}\n";
+  ASSERT_TRUE(arena.Parse(jsonl, true, err)) << err;
+  ASSERT_TRUE(arena.IsJsonLines());
+  const uint32_t row0 = arena.Node(0).firstChild;
+  ASSERT_NE(row0, kInvalidNodeIndex);
+  EXPECT_EQ(arena.Node(row0).srcLine, 2u);
+  const uint32_t row1 = arena.Node(row0).nextSibling;
+  ASSERT_NE(row1, kInvalidNodeIndex);
+  EXPECT_EQ(arena.Node(row1).srcLine, 4u);
+  const uint32_t secKey = arena.Node(row1).firstChild;
+  ASSERT_NE(secKey, kInvalidNodeIndex);
+  EXPECT_EQ(arena.Node(secKey).srcLine, 4u);
+  EXPECT_EQ(arena.Node(secKey).srcColStart, 1u);
+  EXPECT_EQ(arena.Node(secKey).srcColEnd, 9u);
+}
+
+TEST(JsonStreamTest, SearchSupportsFastPathsContainerLabelsAndCancellation) {
+  const std::string doc =
+      "{\"items\":[{\"name\":\"Hello\\nWorld\"},{\"tips\":\"\xE8\xAF\xA5\xE8\xBD\xAF\xE4\xBB\xB6\xE6\xB6\x89\xE5\xAB\x8C\xE5\xAD\x98\xE5\x9C\xA8\xE5\x8D\xB1\xE9\x99\xA9\xE8\xA1\x8C\xE4\xB8\xBA\xE4\xBB\xA3\xE7\xA0\x81\"}],\"meta\":{\"k\":1}}";
+  JsonTreeArena arena;
+  std::string err;
+  ASSERT_TRUE(arena.Parse(doc, false, err)) << err;
+
+  std::vector<uint32_t> hits;
+  // Pure Chinese (SIMD fast path)
+  ASSERT_TRUE(arena.SearchNodes("\xE8\xAF\xA5\xE8\xBD\xAF\xE4\xBB\xB6", hits, nullptr, 0));
+  ASSERT_EQ(hits.size(), 1u);
+  EXPECT_EQ(arena.BuildJsonPointer(hits[0]), "/items/1/tips");
+
+  // ASCII case-insensitive without spaces
+  ASSERT_TRUE(arena.SearchNodes("HELLO", hits, nullptr, 0));
+  ASSERT_EQ(hits.size(), 1u);
+  EXPECT_EQ(arena.BuildJsonPointer(hits[0]), "/items/0/name");
+
+  // Space-normalized match across '\n'
+  ASSERT_TRUE(arena.SearchNodes("hello world", hits, nullptr, 0));
+  ASSERT_EQ(hits.size(), 1u);
+  EXPECT_EQ(arena.BuildJsonPointer(hits[0]), "/items/0/name");
+
+  // Array index & container label
+  ASSERT_TRUE(arena.SearchNodes("[1]", hits, nullptr, 0));
+  ASSERT_EQ(hits.size(), 1u);
+  EXPECT_EQ(arena.BuildJsonPointer(hits[0]), "/items/1");
+
+  ASSERT_TRUE(arena.SearchNodes("items [ ]", hits, nullptr, 0));
+  ASSERT_EQ(hits.size(), 1u);
+  EXPECT_EQ(arena.BuildJsonPointer(hits[0]), "/items");
+
+  ASSERT_TRUE(arena.SearchNodes("meta { }", hits, nullptr, 0));
+  ASSERT_EQ(hits.size(), 1u);
+  EXPECT_EQ(arena.BuildJsonPointer(hits[0]), "/meta");
+
+  // Pre-cancelled generation token must abort immediately and return false
+  std::atomic<uint64_t> gen{2};
+  EXPECT_FALSE(arena.SearchNodes("items", hits, &gen, 1));
+  EXPECT_TRUE(hits.empty());
+}
+
+TEST(JsonStreamTest, LargeArrayChineseSearchAndPositionsAreFast) {
+  std::string xmlPayload(1024, 'x');
+  std::string doc;
+  doc.reserve(12500000);
+  doc.push_back('[');
+  for (int i = 0; i < 10000; ++i) {
+    if (i > 0)
+      doc.push_back(',');
+    doc += "\n  {\"tips\":\"\xE8\xAF\xA5\xE8\xBD\xAF\xE4\xBB\xB6\xE6\xB6\x89\xE5\xAB\x8C\xE5\xAD\x98\xE5\x9C\xA8\xE5\x8D\xB1\xE9\x99\xA9\xE8\xA1\x8C\xE4\xB8\xBA\xE4\xBB\xA3\xE7\xA0\x81\xEF\xBC\x8C\xE5\x8F\xAF\xE8\x83\xBD\xE7\xBB\x99\xE6\x82\xA8\xE9\x80\xA0\xE6\x88\x90\xE4\xB8\x8D\xE5\xBF\x85\xE8\xA6\x81\xE7\x9A\x84\xE6\x8D\x9F\xE5\xA4\xB1\xE3\x80\x82\",\"xml_id\":\"";
+    doc += std::to_string(240000 + i);
+    doc += "\",\"xml_content\":\"";
+    doc += xmlPayload;
+    doc += "\",\"samples\":[],\"log\":[]}";
+  }
+  doc += "\n]";
+
+  JsonTreeArena arena;
+  std::string err;
+  ASSERT_TRUE(arena.Parse(doc, false, err)) << err;
+  EXPECT_EQ(arena.NodeCount(), 1u + 10000u * 6u);
+
+  std::vector<uint32_t> hits;
+  const auto t0 = std::chrono::steady_clock::now();
+  ASSERT_TRUE(arena.SearchNodes(
+      "\xE8\xAF\xA5\xE8\xBD\xAF\xE4\xBB\xB6\xE6\xB6\x89\xE5\xAB\x8C\xE5\xAD\x98\xE5\x9C\xA8\xE5\x8D\xB1\xE9\x99\xA9\xE8\xA1\x8C\xE4\xB8\xBA\xE4\xBB\xA3\xE7\xA0\x81",
+      hits, nullptr, 0));
+  const auto t1 = std::chrono::steady_clock::now();
+  const auto ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+  EXPECT_LT(ms, 500) << "Chinese search over 10k records took " << ms << " ms";
+
+  ASSERT_EQ(hits.size(), 10000u);
+  EXPECT_TRUE(arena.Node(hits.front()).HasSourcePos());
+  EXPECT_TRUE(arena.Node(hits.back()).HasSourcePos());
+  EXPECT_EQ(arena.Node(hits.front()).srcLine, 1u);
+  EXPECT_EQ(arena.Node(hits.back()).srcLine, 10000u);
 }
