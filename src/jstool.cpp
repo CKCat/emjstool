@@ -1,10 +1,12 @@
 #include "jstool.h"
+#include "hash_utils.h"
 #include "icon_utils.h"
 #include "json_locator.h"
 #include "json_utils.h"
 #include "jsonl_utils.h"
 #include "mimetools.h"
 #include "string_utils.h"
+#include "time_utils.h"
 #include <algorithm>
 #include <cctype>
 #include <commctrl.h>
@@ -418,13 +420,84 @@ HWND MyCFrame::GetHostHwnd() const noexcept {
   return nullptr;
 }
 
+constexpr UINT_PTR kSearchSubclassId = 1;
+constexpr wchar_t kSearchCueText[] = L"Search keys or values...";
+
 void MyCFrame::ResetCustomBarState() noexcept {
   m_hCustomBar = nullptr;
   m_hTreeView = nullptr;
   m_hSearchBox = nullptr;
+  m_hBtnClear = nullptr;
+  m_hBtnPrev = nullptr;
+  m_hBtnNext = nullptr;
   m_hBtnRefresh = nullptr;
   m_hSearchStatus = nullptr;
   m_nBarID = 0;
+  m_lastParseError.clear();
+}
+
+bool MyCFrame::QueryHighContrast() const noexcept {
+  HIGHCONTRASTW hc{};
+  hc.cbSize = sizeof(hc);
+  if (SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(hc), &hc, 0) != FALSE) {
+    return (hc.dwFlags & HCF_HIGHCONTRASTON) != 0;
+  }
+  return false;
+}
+
+LRESULT CALLBACK MyCFrame::SearchBoxSubclassProc(HWND hWnd, UINT uMsg,
+                                                 WPARAM wParam, LPARAM lParam,
+                                                 UINT_PTR uIdSubclass,
+                                                 DWORD_PTR dwRefData) {
+  MyCFrame *pFrame = reinterpret_cast<MyCFrame *>(dwRefData);
+
+  if (uMsg == WM_NCDESTROY) {
+    RemoveWindowSubclass(hWnd, SearchBoxSubclassProc, uIdSubclass);
+    return DefSubclassProc(hWnd, uMsg, wParam, lParam);
+  }
+
+  if (uMsg == WM_PAINT) {
+    const LRESULT res = DefSubclassProc(hWnd, uMsg, wParam, lParam);
+    if (pFrame != nullptr && pFrame->m_barPalette.useCustomDark &&
+        GetWindowTextLengthW(hWnd) == 0 && !pFrame->IsImeComposing(hWnd)) {
+      HDC hdc = GetDC(hWnd);
+      if (hdc != nullptr) {
+        RECT rcEdit{};
+        SendMessageW(hWnd, EM_GETRECT, 0, reinterpret_cast<LPARAM>(&rcEdit));
+        HGDIOBJ oldFont = (pFrame->m_hUiFont != nullptr)
+                              ? SelectObject(hdc, pFrame->m_hUiFont)
+                              : nullptr;
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, static_cast<COLORREF>(pFrame->m_barPalette.cueText));
+        DrawTextW(hdc, kSearchCueText, -1, &rcEdit,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX |
+                      DT_END_ELLIPSIS);
+        if (oldFont != nullptr) {
+          SelectObject(hdc, oldFont);
+        }
+        ReleaseDC(hWnd, hdc);
+      }
+    }
+    return res;
+  }
+
+  const LRESULT res = DefSubclassProc(hWnd, uMsg, wParam, lParam);
+  if (pFrame != nullptr && pFrame->m_barPalette.useCustomDark) {
+    switch (uMsg) {
+    case WM_SETFOCUS:
+    case WM_KILLFOCUS:
+    case WM_SETTEXT:
+    case WM_CHAR:
+    case WM_PASTE:
+    case WM_CUT:
+    case WM_CLEAR:
+      InvalidateRect(hWnd, nullptr, TRUE);
+      break;
+    default:
+      break;
+    }
+  }
+  return res;
 }
 
 void MyCFrame::ClearMenuIconCache() {
@@ -450,24 +523,101 @@ void MyCFrame::CleanupResources() {
 void MyCFrame::LoadOptions() {
   if (m_bOptionsLoaded)
     return;
+
+  // JSON & TreeView (preserves legacy INI/registry keys)
   m_options.eolMode = GetProfileInt(L"EolMode", 0);
-  if (m_options.eolMode < 0 || m_options.eolMode > 2)
-    m_options.eolMode = 0;
   m_options.minKeepComments = (GetProfileInt(L"MinKeepComments", 0) != 0);
   m_options.formatUseSpaces = (GetProfileInt(L"FormatUseSpaces", 1) != 0);
   m_options.formatSpaces = GetProfileInt(L"FormatSpaces", 4);
-  if (m_options.formatSpaces < 1 || m_options.formatSpaces > 16)
-    m_options.formatSpaces = 4;
   m_options.formatKeepIndent = (GetProfileInt(L"FormatKeepIndent", 0) != 0);
+  m_options.allowJson5 = (GetProfileInt(L"AllowJson5", 1) != 0);
+  m_options.ensureAscii = (GetProfileInt(L"EnsureAscii", 0) != 0);
+  m_options.treeDockPos =
+      static_cast<TreeDockPos>(GetProfileInt(L"TreeDockPos", 0));
+
+  // Base64
+  m_options.base64.preset =
+      static_cast<Base64Preset>(GetProfileInt(L"B64Preset", 0));
+  wchar_t alphaBuf[128]{};
+  GetProfileString(L"B64Alphabet", alphaBuf, static_cast<DWORD>(_countof(alphaBuf)),
+                   utf8_to_utf16(kBase64StdAlphabet).c_str());
+  m_options.base64.alphabet = utf16_to_utf8(alphaBuf);
+  wchar_t padBuf[8]{};
+  GetProfileString(L"B64PadChar", padBuf, static_cast<DWORD>(_countof(padBuf)),
+                   L"=");
+  m_options.base64.padChar = (padBuf[0] != L'\0' && padBuf[0] < 128)
+                                 ? static_cast<char>(padBuf[0])
+                                 : '=';
+  m_options.base64.emitPadding = (GetProfileInt(L"B64EmitPadding", 1) != 0);
+  m_options.base64.lineWrap = GetProfileInt(L"B64LineWrap", 0);
+  m_options.base64.strictDecode = (GetProfileInt(L"B64StrictDecode", 0) != 0);
+
+  // Hex / URL / HTML
+  m_options.hex.uppercase = (GetProfileInt(L"HexUppercase", 1) != 0);
+  m_options.hex.separator =
+      static_cast<HexSeparator>(GetProfileInt(L"HexSeparator", 0));
+  m_options.url.spaceAsPlus = (GetProfileInt(L"UrlSpaceAsPlus", 0) != 0);
+  m_options.url.decodePlusAsSpace =
+      (GetProfileInt(L"UrlDecodePlusAsSpace", 1) != 0);
+  m_options.html.encodeNonAscii =
+      (GetProfileInt(L"HtmlEncodeNonAscii", 1) != 0);
+
+  // Hash / Time
+  m_options.hash.format =
+      static_cast<HashOutputFormat>(GetProfileInt(L"HashFormat", 0));
+  m_options.hash.action =
+      static_cast<HashOutputAction>(GetProfileInt(L"HashAction", 0));
+  m_options.time.useUtc = (GetProfileInt(L"TimeUseUtc", 0) != 0);
+  m_options.time.dateFormat =
+      static_cast<TimeDateFormat>(GetProfileInt(L"TimeDateFormat", 0));
+  m_options.time.timestampUnit =
+      static_cast<TimestampOutputUnit>(GetProfileInt(L"TimeStampUnit", 0));
+
+  SanitizePluginOptions(m_options);
   m_bOptionsLoaded = true;
 }
 
 void MyCFrame::SaveOptions() {
+  SanitizePluginOptions(m_options);
+
+  // JSON & TreeView
   WriteProfileInt(L"EolMode", m_options.eolMode);
   WriteProfileInt(L"MinKeepComments", m_options.minKeepComments ? 1 : 0);
   WriteProfileInt(L"FormatUseSpaces", m_options.formatUseSpaces ? 1 : 0);
   WriteProfileInt(L"FormatSpaces", m_options.formatSpaces);
   WriteProfileInt(L"FormatKeepIndent", m_options.formatKeepIndent ? 1 : 0);
+  WriteProfileInt(L"AllowJson5", m_options.allowJson5 ? 1 : 0);
+  WriteProfileInt(L"EnsureAscii", m_options.ensureAscii ? 1 : 0);
+  WriteProfileInt(L"TreeDockPos", static_cast<int>(m_options.treeDockPos));
+
+  // Base64
+  WriteProfileInt(L"B64Preset", static_cast<int>(m_options.base64.preset));
+  WriteProfileString(L"B64Alphabet",
+                     utf8_to_utf16(m_options.base64.alphabet).c_str());
+  wchar_t padBuf[2]{static_cast<wchar_t>(
+                        static_cast<unsigned char>(m_options.base64.padChar)),
+                    L'\0'};
+  WriteProfileString(L"B64PadChar", padBuf);
+  WriteProfileInt(L"B64EmitPadding", m_options.base64.emitPadding ? 1 : 0);
+  WriteProfileInt(L"B64LineWrap", m_options.base64.lineWrap);
+  WriteProfileInt(L"B64StrictDecode", m_options.base64.strictDecode ? 1 : 0);
+
+  // Hex / URL / HTML
+  WriteProfileInt(L"HexUppercase", m_options.hex.uppercase ? 1 : 0);
+  WriteProfileInt(L"HexSeparator", static_cast<int>(m_options.hex.separator));
+  WriteProfileInt(L"UrlSpaceAsPlus", m_options.url.spaceAsPlus ? 1 : 0);
+  WriteProfileInt(L"UrlDecodePlusAsSpace",
+                  m_options.url.decodePlusAsSpace ? 1 : 0);
+  WriteProfileInt(L"HtmlEncodeNonAscii", m_options.html.encodeNonAscii ? 1 : 0);
+
+  // Hash / Time
+  WriteProfileInt(L"HashFormat", static_cast<int>(m_options.hash.format));
+  WriteProfileInt(L"HashAction", static_cast<int>(m_options.hash.action));
+  WriteProfileInt(L"TimeUseUtc", m_options.time.useUtc ? 1 : 0);
+  WriteProfileInt(L"TimeDateFormat",
+                  static_cast<int>(m_options.time.dateFormat));
+  WriteProfileInt(L"TimeStampUnit",
+                  static_cast<int>(m_options.time.timestampUnit));
 }
 
 bool MyCFrame::IsImeComposing(HWND hwnd) const {
@@ -667,6 +817,12 @@ void MyCFrame::RefreshThemeAndDpi(HWND hwndView) {
     m_crBarText = GetSysColor(COLOR_WINDOWTEXT);
   }
 
+  m_highContrast = QueryHighContrast();
+  m_barPalette = UiTheme::ResolveBarPalette(
+      isVeryDark, static_cast<uint32_t>(m_crBarBack),
+      static_cast<uint32_t>(m_crBarText), m_highContrast);
+  const bool darkControls = m_barPalette.useCustomDark;
+
   RecreateUiFont();
 
   if (m_hBarBrush != nullptr) {
@@ -675,7 +831,8 @@ void MyCFrame::RefreshThemeAndDpi(HWND hwndView) {
   }
   m_hBarBrush = CreateSolidBrush(m_crBarBack);
 
-  HWND controls[] = {m_hTreeView, m_hSearchBox, m_hBtnRefresh, m_hSearchStatus};
+  HWND controls[] = {m_hTreeView, m_hSearchBox, m_hBtnClear, m_hBtnPrev,
+                     m_hBtnNext, m_hBtnRefresh, m_hSearchStatus};
   for (HWND hCtrl : controls) {
     if (hCtrl != nullptr && IsWindow(hCtrl) && m_hUiFont != nullptr) {
       SendMessageW(hCtrl, WM_SETFONT, reinterpret_cast<WPARAM>(m_hUiFont),
@@ -683,20 +840,44 @@ void MyCFrame::RefreshThemeAndDpi(HWND hwndView) {
     }
   }
 
+  auto setClientEdge = [](HWND hCtrl, bool enable) {
+    if (hCtrl == nullptr || !IsWindow(hCtrl))
+      return;
+    LONG_PTR ex = GetWindowLongPtrW(hCtrl, GWL_EXSTYLE);
+    const LONG_PTR next = enable ? (ex | WS_EX_CLIENTEDGE)
+                                 : (ex & ~static_cast<LONG_PTR>(WS_EX_CLIENTEDGE));
+    if (next != ex) {
+      SetWindowLongPtrW(hCtrl, GWL_EXSTYLE, next);
+      SetWindowPos(hCtrl, nullptr, 0, 0, 0, 0,
+                   SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
+                       SWP_FRAMECHANGED);
+    }
+  };
+
   if (m_hTreeView != nullptr && IsWindow(m_hTreeView)) {
-    SetWindowTheme(m_hTreeView, isVeryDark ? L"DarkMode_Explorer" : L"Explorer",
-                   nullptr);
+    setClientEdge(m_hTreeView, !darkControls);
+    SetWindowTheme(m_hTreeView,
+                   darkControls ? L"DarkMode_Explorer" : L"Explorer", nullptr);
     TreeView_SetBkColor(m_hTreeView, m_crBarBack);
     TreeView_SetTextColor(m_hTreeView, m_crBarText);
     TreeView_SetIndent(m_hTreeView, ScaleDpi(20));
+    InvalidateRect(m_hTreeView, nullptr, TRUE);
   }
   if (m_hSearchBox != nullptr && IsWindow(m_hSearchBox)) {
-    SetWindowTheme(m_hSearchBox, isVeryDark ? L"DarkMode_CFD" : L"Explorer",
+    setClientEdge(m_hSearchBox, !darkControls);
+    SetWindowTheme(m_hSearchBox, darkControls ? L"DarkMode_CFD" : L"Explorer",
                    nullptr);
+    SendMessageW(m_hSearchBox, EM_SETCUEBANNER, TRUE,
+                 reinterpret_cast<LPARAM>(darkControls ? L"" : kSearchCueText));
+    InvalidateRect(m_hSearchBox, nullptr, TRUE);
   }
-  if (m_hBtnRefresh != nullptr && IsWindow(m_hBtnRefresh)) {
-    SetWindowTheme(m_hBtnRefresh,
-                   isVeryDark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
+  HWND btns[] = {m_hBtnClear, m_hBtnPrev, m_hBtnNext, m_hBtnRefresh};
+  for (HWND hBtn : btns) {
+    if (hBtn != nullptr && IsWindow(hBtn)) {
+      SetWindowTheme(hBtn, darkControls ? L"DarkMode_Explorer" : L"Explorer",
+                     nullptr);
+      InvalidateRect(hBtn, nullptr, TRUE);
+    }
   }
 }
 
@@ -709,42 +890,64 @@ void MyCFrame::LayoutCustomBar(HWND hContainer) {
   const int h = (std::max)(0, static_cast<int>(rc.bottom - rc.top));
 
   const int rowH = ScaleDpi(24);
-  const int btnW = ScaleDpi(68);
-  const int statusW = ScaleDpi(54);
-  const int pad = ScaleDpi(2);
+  const int margin = ScaleDpi(4);
+  const int gap = ScaleDpi(3);
+  const int refreshW = ScaleDpi(64);
+  const int miniW = ScaleDpi(24);
+  const int statusW = ScaleDpi(56);
 
-  int searchW = w - btnW - statusW - pad * 2;
-  if (searchW < ScaleDpi(40)) {
-    searchW = (std::max)(0, w - btnW - pad);
-    if (m_hSearchBox != nullptr)
-      MoveWindow(m_hSearchBox, 0, 0, searchW, rowH, TRUE);
-    if (m_hSearchStatus != nullptr)
-      ShowWindow(m_hSearchStatus, SW_HIDE);
-    if (m_hBtnRefresh != nullptr)
-      MoveWindow(m_hBtnRefresh, searchW + pad, 0,
-                 (std::max)(0, w - searchW - pad), rowH, TRUE);
-  } else {
-    if (m_hSearchBox != nullptr)
-      MoveWindow(m_hSearchBox, 0, 0, searchW, rowH, TRUE);
-    if (m_hSearchStatus != nullptr) {
-      ShowWindow(m_hSearchStatus, SW_SHOW);
-      MoveWindow(m_hSearchStatus, searchW + pad, 0, statusW, rowH, TRUE);
+  const bool hasQuery = (m_hSearchBox != nullptr && IsWindow(m_hSearchBox) &&
+                         GetWindowTextLengthW(m_hSearchBox) > 0);
+  const bool hasStatus = (m_hSearchStatus != nullptr &&
+                          IsWindow(m_hSearchStatus) &&
+                          GetWindowTextLengthW(m_hSearchStatus) > 0);
+
+  const UiTheme::TreeToolbarLayout lay = UiTheme::ComputeTreeToolbarLayout(
+      w, rowH, margin, gap, refreshW, miniW, statusW, hasQuery, hasStatus);
+
+  auto place = [](HWND hWnd, const UiTheme::DialogRect &r, bool show) {
+    if (hWnd == nullptr || !IsWindow(hWnd))
+      return;
+    ShowWindow(hWnd, show ? SW_SHOW : SW_HIDE);
+    if (show) {
+      MoveWindow(hWnd, r.left, r.top, (std::max)(0, r.right - r.left),
+                 (std::max)(0, r.bottom - r.top), TRUE);
     }
-    if (m_hBtnRefresh != nullptr)
-      MoveWindow(m_hBtnRefresh, searchW + pad + statusW + pad, 0,
-                 (std::max)(0, w - (searchW + pad + statusW + pad)), rowH,
-                 TRUE);
-  }
+  };
 
+  place(m_hSearchBox, lay.search, true);
+  place(m_hBtnClear, lay.btnClear, lay.showClear);
+  place(m_hBtnPrev, lay.btnPrev, lay.showNav);
+  place(m_hBtnNext, lay.btnNext, lay.showNav);
+  place(m_hSearchStatus, lay.status, lay.showStatus);
+  place(m_hBtnRefresh, lay.btnRefresh, true);
+
+  const bool canStep = !m_searchResults.empty();
+  if (m_hBtnPrev != nullptr && IsWindow(m_hBtnPrev))
+    EnableWindow(m_hBtnPrev, canStep ? TRUE : FALSE);
+  if (m_hBtnNext != nullptr && IsWindow(m_hBtnNext))
+    EnableWindow(m_hBtnNext, canStep ? TRUE : FALSE);
+
+  const int treeTop = margin + rowH + ScaleDpi(5);
   if (m_hTreeView != nullptr) {
-    MoveWindow(m_hTreeView, 0, rowH + pad, w, (std::max)(0, h - rowH - pad),
-               TRUE);
+    MoveWindow(m_hTreeView, 0, treeTop, w, (std::max)(0, h - treeTop), TRUE);
   }
+  InvalidateRect(hContainer, nullptr, TRUE);
 }
 
 void MyCFrame::SetSearchStatusText(const wchar_t *text) {
   if (m_hSearchStatus != nullptr && IsWindow(m_hSearchStatus)) {
-    SetWindowTextW(m_hSearchStatus, text != nullptr ? text : L"");
+    const bool wasEmpty = (GetWindowTextLengthW(m_hSearchStatus) == 0);
+    const wchar_t *safeText = (text != nullptr) ? text : L"";
+    const bool isEmpty = (safeText[0] == L'\0');
+    SetWindowTextW(m_hSearchStatus, safeText);
+    if (wasEmpty != isEmpty) {
+      HWND hContainer = GetParent(m_hSearchStatus);
+      if (hContainer != nullptr && IsWindow(hContainer)) {
+        LayoutCustomBar(hContainer);
+        InvalidateRect(hContainer, nullptr, TRUE);
+      }
+    }
   }
 }
 
@@ -823,10 +1026,13 @@ void MyCFrame::ProcessJson(HWND hwnd, int commandId) {
       }
     }
 
-    std::string strictJson = ConvertJson5ToJson(rawJson);
+    std::string strictJson =
+        m_options.allowJson5 ? ConvertJson5ToJson(rawJson) : rawJson;
     const int indentSize =
         m_options.formatUseSpaces ? m_options.formatSpaces : 1;
     const char indentChar = m_options.formatUseSpaces ? ' ' : '\t';
+    const bool allowComments = m_options.allowJson5;
+    const bool ensureAscii = m_options.ensureAscii;
 
     JsonLineMode lineMode = JsonLineMode::kFormat;
     bool processedOk = false;
@@ -834,24 +1040,25 @@ void MyCFrame::ProcessJson(HWND hwnd, int commandId) {
       if (commandId == IDM_JSON_SORT) {
         lineMode = JsonLineMode::kSort;
         nlohmann::json j =
-            nlohmann::json::parse(strictJson, nullptr, true, true);
-        resultUtf8 = j.dump(indentSize, indentChar);
+            nlohmann::json::parse(strictJson, nullptr, true, allowComments);
+        resultUtf8 = j.dump(indentSize, indentChar, ensureAscii);
         processedOk = true;
       } else if (commandId == IDM_JSON_FORMAT) {
         lineMode = JsonLineMode::kFormat;
-        ojson oj = ojson::parse(strictJson, nullptr, true, true);
-        resultUtf8 = oj.dump(indentSize, indentChar);
+        ojson oj = ojson::parse(strictJson, nullptr, true, allowComments);
+        resultUtf8 = oj.dump(indentSize, indentChar, ensureAscii);
         processedOk = true;
       } else if (commandId == IDM_JSON_MINIFY) {
         lineMode = JsonLineMode::kMinify;
-        ojson oj = ojson::parse(strictJson, nullptr, true, true);
-        resultUtf8 = oj.dump();
+        ojson oj = ojson::parse(strictJson, nullptr, true, allowComments);
+        resultUtf8 = oj.dump(-1, ' ', ensureAscii);
         processedOk = true;
       } else {
         return;
       }
     } catch (const nlohmann::json::parse_error &) {
-      if (ProcessJsonLines(rawJson, lineMode, resultUtf8)) {
+      if (ProcessJsonLines(rawJson, lineMode, resultUtf8, allowComments,
+                           ensureAscii)) {
         processedOk = true;
       } else {
         throw;
@@ -1028,6 +1235,7 @@ void MyCFrame::ExecuteSearch(bool forceRefresh, bool backwards, bool navigate) {
     m_searchResults.clear();
     m_searchIndex = 0;
     SetSearchStatusText(L"");
+    LayoutCustomBar(GetParent(m_hSearchBox));
     return;
   }
 
@@ -1037,7 +1245,9 @@ void MyCFrame::ExecuteSearch(bool forceRefresh, bool backwards, bool navigate) {
   std::wstring queryLower = ToLowerW(query);
 
   if (!m_hasValidDoc) {
+    m_searchResults.clear();
     SetSearchStatusText(L"0 / 0");
+    LayoutCustomBar(GetParent(m_hSearchBox));
     return;
   }
 
@@ -1057,6 +1267,7 @@ void MyCFrame::ExecuteSearch(bool forceRefresh, bool backwards, bool navigate) {
 
   if (m_searchResults.empty()) {
     SetSearchStatusText(L"0 / 0");
+    LayoutCustomBar(GetParent(m_hSearchBox));
     return;
   }
 
@@ -1064,6 +1275,7 @@ void MyCFrame::ExecuteSearch(bool forceRefresh, bool backwards, bool navigate) {
   StringCchPrintfW(statusBuf, _countof(statusBuf), L"%zu / %zu",
                    m_searchIndex + 1, m_searchResults.size());
   SetSearchStatusText(statusBuf);
+  LayoutCustomBar(GetParent(m_hSearchBox));
 
   if (navigate) {
     SelectPathInTree(m_searchResults[m_searchIndex], true);
@@ -1082,11 +1294,17 @@ void MyCFrame::ShowTreeContextMenu(HWND hTree, POINT screenPt) {
     return;
   JsonNodeData *pData = reinterpret_cast<JsonNodeData *>(tvi.lParam);
 
+  const bool isErrorNode =
+      (pData == nullptr && !m_hasValidDoc && !m_lastParseError.empty());
+
   HMENU hMenu = CreatePopupMenu();
   AppendMenuW(hMenu, MF_STRING | (pData != nullptr ? MF_ENABLED : MF_GRAYED),
               IDM_TV_COPY_KEY, L"Copy &Key");
-  AppendMenuW(hMenu, MF_STRING | (pData != nullptr ? MF_ENABLED : MF_GRAYED),
-              IDM_TV_COPY_VALUE, L"Copy &Value");
+  AppendMenuW(
+      hMenu,
+      MF_STRING | ((pData != nullptr || isErrorNode) ? MF_ENABLED : MF_GRAYED),
+      IDM_TV_COPY_VALUE,
+      isErrorNode ? L"Copy &Error Details" : L"Copy &Value");
   AppendMenuW(hMenu, MF_STRING | (pData != nullptr ? MF_ENABLED : MF_GRAYED),
               IDM_TV_COPY_PATH, L"Copy JSON &Pointer");
   AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
@@ -1104,6 +1322,8 @@ void MyCFrame::ShowTreeContextMenu(HWND hTree, POINT screenPt) {
   } else if (cmd == IDM_TV_COPY_PATH && pData != nullptr) {
     CopyTextToClipboard(
         hTree, utf8_to_utf16(pData->path.empty() ? "/" : pData->path));
+  } else if (cmd == IDM_TV_COPY_VALUE && isErrorNode) {
+    CopyTextToClipboard(hTree, m_lastParseError);
   } else if (cmd == IDM_TV_COPY_VALUE && pData != nullptr) {
     try {
       const ojson &val =
@@ -1146,63 +1366,109 @@ void MyCFrame::UpdateTreeView(HWND hwndView) {
   m_hWndLastView = hwndView;
   m_isJsonLines = false;
   m_hasValidDoc = false;
+  m_lastParseError.clear();
   m_lastSearchQuery.clear();
   m_searchResults.clear();
   m_searchIndex = 0;
-  SetSearchStatusText(L"");
 
-  RedrawGuard guard(m_hTreeView, &m_bUpdating);
-  TreeView_DeleteAllItems(m_hTreeView);
-
-  std::wstring wText = ReadDocumentTextW(hwndView);
-  while (!wText.empty() && (wText.back() == L'\n' || wText.back() == L'\r')) {
-    wText.pop_back();
+  const bool hasSearchQuery =
+      (m_hSearchBox != nullptr && IsWindow(m_hSearchBox) &&
+       GetWindowTextLengthW(m_hSearchBox) > 0);
+  if (!hasSearchQuery) {
+    SetSearchStatusText(L"");
   }
 
-  if (wText.empty()) {
-    m_jsonDoc = ojson();
-    TVINSERTSTRUCTW tvis{};
-    tvis.hParent = TVI_ROOT;
-    tvis.hInsertAfter = TVI_LAST;
-    tvis.item.mask = TVIF_TEXT;
-    tvis.item.pszText = const_cast<LPWSTR>(
-        L"(Empty document - open or paste JSON, then click Refresh)");
-    TreeView_InsertItem(m_hTreeView, &tvis);
-    return;
-  }
+  {
+    RedrawGuard guard(m_hTreeView, &m_bUpdating);
+    TreeView_DeleteAllItems(m_hTreeView);
 
-  try {
-    std::string utf8Text = utf16_to_utf8(wText);
-    const size_t bomOffset = SkipUtf8Bom(utf8Text);
-    std::string rawJson =
-        (bomOffset > 0) ? utf8Text.substr(bomOffset) : utf8Text;
-
-    try {
-      std::string strictJson = ConvertJson5ToJson(rawJson);
-      m_jsonDoc = ojson::parse(strictJson, nullptr, true, true);
-      m_isJsonLines = false;
-    } catch (const nlohmann::json::parse_error &) {
-      if (!TryParseJsonLines(rawJson, m_jsonDoc)) {
-        throw;
-      }
-      m_isJsonLines = true;
+    std::wstring wText = ReadDocumentTextW(hwndView);
+    while (!wText.empty() && (wText.back() == L'\n' || wText.back() == L'\r')) {
+      wText.pop_back();
     }
 
-    m_hasValidDoc = true;
-    InsertJsonNode(m_hTreeView, TVI_ROOT, "", m_jsonDoc, "", false);
-    HTREEITEM hRoot = TreeView_GetRoot(m_hTreeView);
-    if (hRoot != nullptr)
-      TreeView_Expand(m_hTreeView, hRoot, TVE_EXPAND);
-  } catch (const std::exception &e) {
-    m_jsonDoc = ojson();
-    m_hasValidDoc = false;
-    std::wstring error = L"Parse Error: " + utf8_to_utf16(e.what());
-    TVINSERTSTRUCTW tvis{};
-    tvis.hParent = TVI_ROOT;
-    tvis.hInsertAfter = TVI_LAST;
-    tvis.item.mask = TVIF_TEXT;
-    tvis.item.pszText = const_cast<LPWSTR>(error.c_str());
-    TreeView_InsertItem(m_hTreeView, &tvis);
+    if (wText.empty()) {
+      m_jsonDoc = ojson();
+      TVINSERTSTRUCTW tvis{};
+      tvis.hParent = TVI_ROOT;
+      tvis.hInsertAfter = TVI_LAST;
+      tvis.item.mask = TVIF_TEXT;
+      tvis.item.pszText = const_cast<LPWSTR>(
+          L"(Empty document - open or paste JSON, then click Refresh)");
+      TreeView_InsertItem(m_hTreeView, &tvis);
+    } else {
+      try {
+        std::string utf8Text = utf16_to_utf8(wText);
+        const size_t bomOffset = SkipUtf8Bom(utf8Text);
+        std::string rawJson =
+            (bomOffset > 0) ? utf8Text.substr(bomOffset) : utf8Text;
+
+        try {
+          std::string strictJson =
+              m_options.allowJson5 ? ConvertJson5ToJson(rawJson) : rawJson;
+          m_jsonDoc =
+              ojson::parse(strictJson, nullptr, true, m_options.allowJson5);
+          m_isJsonLines = false;
+        } catch (const nlohmann::json::parse_error &) {
+          if (!TryParseJsonLines(rawJson, m_jsonDoc, m_options.allowJson5)) {
+            throw;
+          }
+          m_isJsonLines = true;
+        }
+
+        m_hasValidDoc = true;
+        InsertJsonNode(m_hTreeView, TVI_ROOT, "", m_jsonDoc, "", false);
+        HTREEITEM hRoot = TreeView_GetRoot(m_hTreeView);
+        if (hRoot != nullptr)
+          TreeView_Expand(m_hTreeView, hRoot, TVE_EXPAND);
+      } catch (const std::exception &e) {
+        m_jsonDoc = ojson();
+        m_hasValidDoc = false;
+        m_lastParseError = utf8_to_utf16(e.what());
+        const UiTheme::ParsedErrorView pev =
+            UiTheme::FormatJsonParseError(e.what());
+        const std::wstring wHead = utf8_to_utf16(pev.headline);
+
+        TVINSERTSTRUCTW tvis{};
+        tvis.hParent = TVI_ROOT;
+        tvis.hInsertAfter = TVI_LAST;
+        tvis.item.mask = TVIF_TEXT;
+        tvis.item.pszText = const_cast<LPWSTR>(wHead.c_str());
+        HTREEITEM hRoot = TreeView_InsertItem(m_hTreeView, &tvis);
+
+        if (hRoot != nullptr) {
+          for (const std::string &line : pev.detailLines) {
+            std::wstring wLine = utf8_to_utf16(line);
+            TVINSERTSTRUCTW child{};
+            child.hParent = hRoot;
+            child.hInsertAfter = TVI_LAST;
+            child.item.mask = TVIF_TEXT;
+            child.item.pszText = const_cast<LPWSTR>(wLine.c_str());
+            TreeView_InsertItem(m_hTreeView, &child);
+          }
+          std::wstring wHint = utf8_to_utf16(pev.hint);
+          TVINSERTSTRUCTW hintItem{};
+          hintItem.hParent = hRoot;
+          hintItem.hInsertAfter = TVI_LAST;
+          hintItem.item.mask = TVIF_TEXT;
+          hintItem.item.pszText = const_cast<LPWSTR>(wHint.c_str());
+          TreeView_InsertItem(m_hTreeView, &hintItem);
+          TreeView_Expand(m_hTreeView, hRoot, TVE_EXPAND);
+        }
+
+        std::wstring statusErr = L"JSON Parse Error: " + wHead;
+        Editor_SetStatusW(hwndView, statusErr.c_str());
+      }
+    }
+  }
+
+  // Keep search bar text and match counter synchronized after Refresh.
+  if (hasSearchQuery) {
+    if (m_hasValidDoc) {
+      ExecuteSearch(true, false, false);
+    } else {
+      SetSearchStatusText(L"0 / 0");
+    }
   }
 }
 
@@ -1243,27 +1509,42 @@ void MyCFrame::ToggleTreeView(HWND hwndView) {
       hContainer, reinterpret_cast<HMENU>(IDC_TXT_SEARCH),
       EEGetInstanceHandle(), nullptr);
 
+  m_hBtnClear = CreateWindowExW(
+      0, L"BUTTON", L"\x00D7", WS_CHILD | BS_PUSHBUTTON, 120, 0, 24, 24,
+      hContainer, reinterpret_cast<HMENU>(IDC_BTN_SEARCH_CLEAR),
+      EEGetInstanceHandle(), nullptr);
+
+  m_hBtnPrev = CreateWindowExW(
+      0, L"BUTTON", L"\x2191", WS_CHILD | BS_PUSHBUTTON, 146, 0, 24, 24,
+      hContainer, reinterpret_cast<HMENU>(IDC_BTN_SEARCH_PREV),
+      EEGetInstanceHandle(), nullptr);
+
+  m_hBtnNext = CreateWindowExW(
+      0, L"BUTTON", L"\x2193", WS_CHILD | BS_PUSHBUTTON, 172, 0, 24, 24,
+      hContainer, reinterpret_cast<HMENU>(IDC_BTN_SEARCH_NEXT),
+      EEGetInstanceHandle(), nullptr);
+
   m_hSearchStatus = CreateWindowExW(
       0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_CENTER | SS_CENTERIMAGE,
-      122, 0, 48, 24, hContainer,
+      198, 0, 56, 24, hContainer,
       reinterpret_cast<HMENU>(IDC_LBL_SEARCH_STATUS), EEGetInstanceHandle(),
       nullptr);
 
   m_hBtnRefresh = CreateWindowExW(
-      0, L"BUTTON", L"Refresh", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 172, 0,
-      68, 24, hContainer, reinterpret_cast<HMENU>(IDC_REFRESH_BUTTON),
+      0, L"BUTTON", L"Refresh", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 256, 0,
+      64, 24, hContainer, reinterpret_cast<HMENU>(IDC_REFRESH_BUTTON),
       EEGetInstanceHandle(), nullptr);
 
   m_hTreeView = CreateWindowExW(
       WS_EX_CLIENTEDGE, WC_TREEVIEWW, L"",
       WS_CHILD | WS_VISIBLE | TVS_HASLINES | TVS_HASBUTTONS | TVS_LINESATROOT |
-          TVS_SHOWSELALWAYS | WS_HSCROLL | WS_VSCROLL,
+          TVS_SHOWSELALWAYS | TVS_INFOTIP | WS_HSCROLL | WS_VSCROLL,
       0, 26, 240, 374, hContainer, reinterpret_cast<HMENU>(IDC_TREE_VIEW),
       EEGetInstanceHandle(), nullptr);
 
   if (m_hSearchBox != nullptr) {
-    SendMessageW(m_hSearchBox, EM_SETCUEBANNER, TRUE,
-                 reinterpret_cast<LPARAM>(L"Search keys or values..."));
+    SetWindowSubclass(m_hSearchBox, SearchBoxSubclassProc, kSearchSubclassId,
+                      reinterpret_cast<DWORD_PTR>(this));
   }
 
   RefreshThemeAndDpi(hwndView);
@@ -1273,7 +1554,18 @@ void MyCFrame::ToggleTreeView(HWND hwndView) {
 
   CUSTOM_BAR_INFO cbi{};
   cbi.cbSize = sizeof(cbi);
-  cbi.iPos = CUSTOM_BAR_RIGHT;
+  switch (m_options.treeDockPos) {
+  case TreeDockPos::kLeft:
+    cbi.iPos = CUSTOM_BAR_LEFT;
+    break;
+  case TreeDockPos::kBottom:
+    cbi.iPos = CUSTOM_BAR_BOTTOM;
+    break;
+  case TreeDockPos::kRight:
+  default:
+    cbi.iPos = CUSTOM_BAR_RIGHT;
+    break;
+  }
   cbi.pszTitle = L"JSON TreeView";
   cbi.hwndClient = hContainer;
 
@@ -1291,49 +1583,1350 @@ void MyCFrame::ToggleTreeView(HWND hwndView) {
 // Options 对话框
 // --------------------------------------------------------------------------------
 
+namespace {
+
+constexpr int kOptPageCount = 4;
+
+const int kPage0Controls[] = {
+    IDC_GRP_JSON_BASIC, IDC_LBL_EOL, IDC_RDO_EOL_AUTO, IDC_RDO_EOL_WIN,
+    IDC_RDO_EOL_UNIX, IDC_CHK_ALLOW_JSON5, IDC_CHK_ENSURE_ASCII,
+    IDC_GRP_JSON_FMT, IDC_LBL_INDENT, IDC_RDO_INDENT_2, IDC_RDO_INDENT_4,
+    IDC_RDO_INDENT_8, IDC_RDO_INDENT_TAB,
+    IDC_CHK_MIN_KEEP_COMMENTS, IDC_CHK_FORMAT_KEEP_INDENT,
+    IDC_GRP_TREEVIEW, IDC_LBL_TREE_DOCK, IDC_CMB_TREE_DOCK,
+};
+
+const int kPage1Controls[] = {
+    IDC_GRP_B64_TABLE, IDC_LBL_B64_PRESET, IDC_CMB_B64_PRESET,
+    IDC_LBL_B64_ALPHA, IDC_LBL_B64_STATUS, IDC_EDT_B64_ALPHABET,
+    IDC_LBL_B64_PAD, IDC_CMB_B64_PAD,
+    IDC_GRP_B64_BEHAVIOR, IDC_LBL_B64_WRAP, IDC_CMB_B64_WRAP,
+    IDC_CHK_B64_STRICT, IDC_GRP_B64_PREVIEW, IDC_LBL_B64_SAMPLE,
+    IDC_EDT_B64_PREVIEW,
+};
+
+const int kPage2Controls[] = {
+    IDC_GRP_ENC_HEX, IDC_LBL_HEX_CASE, IDC_CMB_HEX_CASE,
+    IDC_LBL_HEX_SEP, IDC_CMB_HEX_SEP, IDC_GRP_ENC_URL,
+    IDC_LBL_URL_SPACE, IDC_CMB_URL_SPACE, IDC_CHK_URL_DECODE_PLUS,
+    IDC_CHK_HTML_NON_ASCII, IDC_GRP_ENC_PREVIEW,
+    IDC_LBL_ENC_HEX_SAMPLE, IDC_EDT_ENC_HEX_PREVIEW,
+    IDC_LBL_ENC_URL_SAMPLE, IDC_EDT_ENC_URL_PREVIEW,
+};
+
+const int kPage3Controls[] = {
+    IDC_GRP_HASH, IDC_LBL_HASH_FMT, IDC_CMB_HASH_FMT,
+    IDC_LBL_HASH_ACT, IDC_CMB_HASH_ACT, IDC_GRP_TIME,
+    IDC_LBL_TIME_TZ, IDC_CMB_TIME_TZ, IDC_LBL_TIME_FMT,
+    IDC_CMB_TIME_FMT, IDC_LBL_TIME_UNIT, IDC_CMB_TIME_UNIT,
+    IDC_GRP_HT_PREVIEW, IDC_LBL_HASH_SAMPLE, IDC_EDT_HASH_PREVIEW,
+    IDC_LBL_TIME_SAMPLE, IDC_EDT_TIME_PREVIEW,
+};
+
+const int kAllGroupBoxes[] = {
+    IDC_GRP_JSON_BASIC, IDC_GRP_JSON_FMT, IDC_GRP_TREEVIEW,
+    IDC_GRP_B64_TABLE, IDC_GRP_B64_BEHAVIOR, IDC_GRP_B64_PREVIEW,
+    IDC_GRP_ENC_HEX, IDC_GRP_ENC_URL, IDC_GRP_ENC_PREVIEW,
+    IDC_GRP_HASH, IDC_GRP_TIME, IDC_GRP_HT_PREVIEW,
+};
+
+const int kPage0Groups[] = {IDC_GRP_JSON_BASIC, IDC_GRP_JSON_FMT,
+                            IDC_GRP_TREEVIEW};
+const int kPage1Groups[] = {IDC_GRP_B64_TABLE, IDC_GRP_B64_BEHAVIOR,
+                            IDC_GRP_B64_PREVIEW};
+const int kPage2Groups[] = {IDC_GRP_ENC_HEX, IDC_GRP_ENC_URL,
+                            IDC_GRP_ENC_PREVIEW};
+const int kPage3Groups[] = {IDC_GRP_HASH, IDC_GRP_TIME, IDC_GRP_HT_PREVIEW};
+
+constexpr UINT_PTR kOptNavSubclassId = 2;
+
+enum class OptNoticeKind {
+  kNone = 0,
+  kInfo = 1,
+  kError = 2,
+};
+
+struct OptionsDlgContext {
+  struct ControlAnchor {
+    int ctrlId = 0;
+    UiTheme::DialogRect initRect{};
+    uint8_t flags = 0;
+  };
+
+  MyCFrame *frame = nullptr;
+  HFONT monoFont = nullptr;
+  HFONT titleFont = nullptr;
+  HFONT sectionFont = nullptr;
+  HFONT navBoldFont = nullptr;
+  HBRUSH canvasBrush = nullptr;
+  HBRUSH sidebarBrush = nullptr;
+  HBRUSH cardBrush = nullptr;
+  HICON navIcons[kOptPageCount]{};
+  UiTheme::OptionsThemePalette theme{};
+  bool suppressB64Events = false;
+  bool b64Valid = true;
+  bool isVeryDark = false;
+  bool highContrast = false;
+  UINT dpi = 96;
+  int currentPage = 0;
+  int navHoverIndex = -1;
+  int sidebarWidthPx = 0;
+  int footerTopOffset = 0;
+  OptNoticeKind noticeKind = OptNoticeKind::kNone;
+  int minClientW = 0;
+  int minClientH = 0;
+  int minTrackW = 0;
+  int minTrackH = 0;
+  int initClientW = 0;
+  int initClientH = 0;
+  UiTheme::DialogRect initPadComboRect{};
+  int initPadEditW = 0;
+  int initPadEditH = 0;
+  std::vector<ControlAnchor> anchors;
+
+  ~OptionsDlgContext() {
+    auto delFont = [](HFONT &f) {
+      if (f != nullptr) {
+        DeleteObject(f);
+        f = nullptr;
+      }
+    };
+    auto delBrush = [](HBRUSH &b) {
+      if (b != nullptr) {
+        DeleteObject(b);
+        b = nullptr;
+      }
+    };
+    delFont(monoFont);
+    delFont(titleFont);
+    delFont(sectionFont);
+    delFont(navBoldFont);
+    delBrush(canvasBrush);
+    delBrush(sidebarBrush);
+    delBrush(cardBrush);
+    for (HICON &hIcon : navIcons) {
+      if (hIcon != nullptr) {
+        DestroyIcon(hIcon);
+        hIcon = nullptr;
+      }
+    }
+  }
+};
+
+LRESULT CALLBACK OptionsNavSubclassProc(HWND hWnd, UINT uMsg, WPARAM wParam,
+                                        LPARAM lParam, UINT_PTR uIdSubclass,
+                                        DWORD_PTR dwRefData) {
+  OptionsDlgContext *ctx = reinterpret_cast<OptionsDlgContext *>(dwRefData);
+  if (uMsg == WM_NCDESTROY) {
+    RemoveWindowSubclass(hWnd, OptionsNavSubclassProc, uIdSubclass);
+    return DefSubclassProc(hWnd, uMsg, wParam, lParam);
+  }
+  if (uMsg == WM_MOUSEMOVE && ctx != nullptr) {
+    TRACKMOUSEEVENT tme{};
+    tme.cbSize = sizeof(tme);
+    tme.dwFlags = TME_LEAVE;
+    tme.hwndTrack = hWnd;
+    TrackMouseEvent(&tme);
+
+    const LRESULT hit = SendMessageW(hWnd, LB_ITEMFROMPOINT, 0, lParam);
+    const int idx = (HIWORD(hit) == 0) ? LOWORD(hit) : -1;
+    if (idx != ctx->navHoverIndex) {
+      const int oldIdx = ctx->navHoverIndex;
+      ctx->navHoverIndex = idx;
+      RECT rc{};
+      if (oldIdx >= 0 &&
+          SendMessageW(hWnd, LB_GETITEMRECT, oldIdx,
+                       reinterpret_cast<LPARAM>(&rc)) != LB_ERR) {
+        InvalidateRect(hWnd, &rc, FALSE);
+      }
+      if (idx >= 0 &&
+          SendMessageW(hWnd, LB_GETITEMRECT, idx,
+                       reinterpret_cast<LPARAM>(&rc)) != LB_ERR) {
+        InvalidateRect(hWnd, &rc, FALSE);
+      }
+    }
+  } else if (uMsg == WM_MOUSELEAVE && ctx != nullptr) {
+    if (ctx->navHoverIndex >= 0) {
+      const int oldIdx = ctx->navHoverIndex;
+      ctx->navHoverIndex = -1;
+      RECT rc{};
+      if (SendMessageW(hWnd, LB_GETITEMRECT, oldIdx,
+                       reinterpret_cast<LPARAM>(&rc)) != LB_ERR) {
+        InvalidateRect(hWnd, &rc, FALSE);
+      }
+    }
+  }
+  return DefSubclassProc(hWnd, uMsg, wParam, lParam);
+}
+
+std::wstring UnescapeMnemonics(const std::wstring &s) {
+  std::wstring out;
+  out.reserve(s.size());
+  for (size_t i = 0; i < s.size(); ++i) {
+    if (s[i] == L'&' && i + 1 < s.size() && s[i + 1] == L'&') {
+      out.push_back(L'&');
+      ++i;
+    } else {
+      out.push_back(s[i]);
+    }
+  }
+  return out;
+}
+
+void CaptureOptionsAnchors(HWND hwndDlg, OptionsDlgContext *ctx) {
+  if (ctx == nullptr || hwndDlg == nullptr || !IsWindow(hwndDlg))
+    return;
+
+  RECT rcWin{};
+  RECT rcCli{};
+  int nonClientW = 0;
+  int nonClientH = 0;
+  if (GetClientRect(hwndDlg, &rcCli) != FALSE) {
+    ctx->initClientW = static_cast<int>(rcCli.right - rcCli.left);
+    ctx->initClientH = static_cast<int>(rcCli.bottom - rcCli.top);
+  }
+  if (GetWindowRect(hwndDlg, &rcWin) != FALSE) {
+    nonClientW =
+        static_cast<int>(rcWin.right - rcWin.left) - ctx->initClientW;
+    nonClientH =
+        static_cast<int>(rcWin.bottom - rcWin.top) - ctx->initClientH;
+  }
+
+  auto getChildRect = [hwndDlg](int ctrlId, RECT &out) -> bool {
+    HWND hCtrl = GetDlgItem(hwndDlg, ctrlId);
+    if (hCtrl == nullptr || GetWindowRect(hCtrl, &out) == FALSE)
+      return false;
+    MapWindowPoints(nullptr, hwndDlg, reinterpret_cast<LPPOINT>(&out), 2);
+    return true;
+  };
+
+  const int dpiInt = static_cast<int>(ctx->dpi);
+  int rightPad = MulDiv(24, dpiInt, 96);
+  RECT rcGrpBasic{};
+  RECT rcTreeCmb{};
+  if (getChildRect(IDC_GRP_JSON_BASIC, rcGrpBasic) &&
+      getChildRect(IDC_CMB_TREE_DOCK, rcTreeCmb)) {
+    rightPad = static_cast<int>(rcGrpBasic.right - rcTreeCmb.right) +
+               (ctx->initClientW - static_cast<int>(rcGrpBasic.right));
+  }
+
+  int maxFixedRight = 0;
+  RECT rcTmp{};
+  if (getChildRect(IDC_RDO_EOL_UNIX, rcTmp)) {
+    maxFixedRight =
+        (std::max)(maxFixedRight, static_cast<int>(rcTmp.right) + rightPad);
+  }
+  if (getChildRect(IDC_RDO_INDENT_TAB, rcTmp)) {
+    maxFixedRight =
+        (std::max)(maxFixedRight, static_cast<int>(rcTmp.right) + rightPad);
+  }
+  RECT rcAlpha{};
+  RECT rcStatus{};
+  if (getChildRect(IDC_LBL_B64_ALPHA, rcAlpha) &&
+      getChildRect(IDC_LBL_B64_STATUS, rcStatus)) {
+    const int b64RowMinRight = static_cast<int>(rcAlpha.right) +
+                               MulDiv(8, dpiInt, 96) +
+                               static_cast<int>(rcStatus.right - rcStatus.left) +
+                               rightPad;
+    maxFixedRight = (std::max)(maxFixedRight, b64RowMinRight);
+  }
+
+  int minComboRight = 0;
+  if (getChildRect(IDC_CMB_TREE_DOCK, rcTreeCmb)) {
+    minComboRight =
+        static_cast<int>(rcTreeCmb.left) + MulDiv(195, dpiInt, 96) + rightPad;
+  }
+
+  int maxCardBottom = 0;
+  for (int grpId : kAllGroupBoxes) {
+    if (getChildRect(grpId, rcTmp)) {
+      maxCardBottom = (std::max)(maxCardBottom, static_cast<int>(rcTmp.bottom));
+    }
+  }
+
+  int footerBandHeight = 0;
+  if (getChildRect(IDC_LBL_OPT_ERROR, rcTmp)) {
+    footerBandHeight = ctx->initClientH - static_cast<int>(rcTmp.top);
+  }
+
+  const UiTheme::OptionsMinSize minSz = UiTheme::ComputeOptionsMinSize(
+      ctx->initClientW, ctx->initClientH, maxFixedRight, minComboRight,
+      maxCardBottom, footerBandHeight, MulDiv(4, dpiInt, 96));
+  ctx->minClientW = minSz.minClientW;
+  ctx->minClientH = minSz.minClientH;
+  ctx->minTrackW = ctx->minClientW + nonClientW;
+  ctx->minTrackH = ctx->minClientH + nonClientH;
+
+  ctx->anchors.clear();
+  auto addAnchor = [hwndDlg, ctx](int ctrlId, uint8_t flags) {
+    HWND hCtrl = GetDlgItem(hwndDlg, ctrlId);
+    if (hCtrl == nullptr)
+      return;
+    RECT rc{};
+    if (GetWindowRect(hCtrl, &rc) == FALSE)
+      return;
+    MapWindowPoints(nullptr, hwndDlg, reinterpret_cast<LPPOINT>(&rc), 2);
+    ctx->anchors.push_back(
+        {ctrlId,
+         {static_cast<int>(rc.left), static_cast<int>(rc.top),
+          static_cast<int>(rc.right), static_cast<int>(rc.bottom)},
+         flags});
+  };
+
+  constexpr uint8_t kLTB =
+      UiTheme::kAnchorLeft | UiTheme::kAnchorTop | UiTheme::kAnchorBottom;
+  constexpr uint8_t kLTR =
+      UiTheme::kAnchorLeft | UiTheme::kAnchorTop | UiTheme::kAnchorRight;
+  constexpr uint8_t kTR = UiTheme::kAnchorTop | UiTheme::kAnchorRight;
+  constexpr uint8_t kLRB =
+      UiTheme::kAnchorLeft | UiTheme::kAnchorRight | UiTheme::kAnchorBottom;
+  constexpr uint8_t kLB = UiTheme::kAnchorLeft | UiTheme::kAnchorBottom;
+  constexpr uint8_t kRB = UiTheme::kAnchorRight | UiTheme::kAnchorBottom;
+
+  addAnchor(IDC_OPT_NAV, kLTB);
+
+  const int kStretchLTR[] = {
+      // Page header
+      IDC_LBL_OPT_PAGE_TITLE, IDC_LBL_OPT_PAGE_SUBTITLE,
+      // GroupBoxes / Cards (all 4 pages)
+      IDC_GRP_JSON_BASIC, IDC_GRP_JSON_FMT, IDC_GRP_TREEVIEW,
+      IDC_GRP_B64_TABLE, IDC_GRP_B64_BEHAVIOR, IDC_GRP_B64_PREVIEW,
+      IDC_GRP_ENC_HEX, IDC_GRP_ENC_URL, IDC_GRP_ENC_PREVIEW,
+      IDC_GRP_HASH, IDC_GRP_TIME, IDC_GRP_HT_PREVIEW,
+      // Stretchable controls
+      IDC_CHK_ALLOW_JSON5, IDC_CHK_ENSURE_ASCII,
+      IDC_CHK_MIN_KEEP_COMMENTS, IDC_CHK_FORMAT_KEEP_INDENT, IDC_CMB_TREE_DOCK,
+      IDC_CMB_B64_PRESET, IDC_EDT_B64_ALPHABET, IDC_CMB_B64_WRAP,
+      IDC_CHK_B64_STRICT, IDC_EDT_B64_PREVIEW, IDC_CMB_HEX_CASE,
+      IDC_CMB_HEX_SEP, IDC_CMB_URL_SPACE, IDC_CHK_URL_DECODE_PLUS,
+      IDC_CHK_HTML_NON_ASCII, IDC_EDT_ENC_HEX_PREVIEW, IDC_EDT_ENC_URL_PREVIEW,
+      IDC_CMB_HASH_FMT, IDC_CMB_HASH_ACT, IDC_CMB_TIME_TZ, IDC_CMB_TIME_FMT,
+      IDC_CMB_TIME_UNIT, IDC_EDT_HASH_PREVIEW, IDC_EDT_TIME_PREVIEW,
+  };
+  for (int id : kStretchLTR) {
+    addAnchor(id, kLTR);
+  }
+
+  addAnchor(IDC_LBL_B64_STATUS, kTR);
+  addAnchor(IDC_LBL_OPT_ERROR, kLRB);
+  addAnchor(IDC_OPT_DIVIDER, kLRB);
+  addAnchor(IDC_BTN_RESET_DEFAULTS, kLB);
+  addAnchor(IDOK, kRB);
+  addAnchor(IDCANCEL, kRB);
+
+  // Capture sidebar width & footer divider offset for Fluent WM_ERASEBKGND.
+  if (HWND hNav = GetDlgItem(hwndDlg, IDC_OPT_NAV)) {
+    RECT rc{};
+    if (GetWindowRect(hNav, &rc) != FALSE) {
+      MapWindowPoints(nullptr, hwndDlg, reinterpret_cast<LPPOINT>(&rc), 2);
+      ctx->sidebarWidthPx =
+          static_cast<int>(rc.right) + MulDiv(6, static_cast<int>(ctx->dpi), 96);
+    }
+  }
+  if (HWND hDiv = GetDlgItem(hwndDlg, IDC_OPT_DIVIDER)) {
+    RECT rc{};
+    if (GetWindowRect(hDiv, &rc) != FALSE) {
+      MapWindowPoints(nullptr, hwndDlg, reinterpret_cast<LPPOINT>(&rc), 2);
+      ctx->footerTopOffset = ctx->initClientH - static_cast<int>(rc.top);
+    }
+  }
+
+  // Capture Base64 Padding combo/edit initial rects for dynamic Custom split.
+  if (HWND hPadCombo = GetDlgItem(hwndDlg, IDC_CMB_B64_PAD)) {
+    RECT rc{};
+    if (GetWindowRect(hPadCombo, &rc) != FALSE) {
+      MapWindowPoints(nullptr, hwndDlg, reinterpret_cast<LPPOINT>(&rc), 2);
+      ctx->initPadComboRect = {static_cast<int>(rc.left),
+                               static_cast<int>(rc.top),
+                               static_cast<int>(rc.right),
+                               static_cast<int>(rc.bottom)};
+    }
+  }
+  if (HWND hPadEdit = GetDlgItem(hwndDlg, IDC_EDT_B64_PAD)) {
+    RECT rc{};
+    if (GetWindowRect(hPadEdit, &rc) != FALSE) {
+      ctx->initPadEditW = static_cast<int>(rc.right - rc.left);
+      ctx->initPadEditH = static_cast<int>(rc.bottom - rc.top);
+    }
+  }
+}
+
+void ApplyEditVerticalCenter(HWND hEdit, int padX) {
+  if (hEdit == nullptr || !IsWindow(hEdit))
+    return;
+  RECT rc{};
+  if (GetClientRect(hEdit, &rc) == FALSE)
+    return;
+
+  HFONT hFont = reinterpret_cast<HFONT>(
+      SendMessageW(hEdit, WM_GETFONT, 0, 0));
+  if (hFont == nullptr) {
+    HWND hParent = GetParent(hEdit);
+    if (hParent != nullptr) {
+      hFont = reinterpret_cast<HFONT>(SendMessageW(hParent, WM_GETFONT, 0, 0));
+    }
+  }
+
+  int textH = 0;
+  HDC hdc = GetDC(hEdit);
+  if (hdc != nullptr) {
+    HGDIOBJ oldFont = (hFont != nullptr) ? SelectObject(hdc, hFont) : nullptr;
+    TEXTMETRICW tm{};
+    if (GetTextMetricsW(hdc, &tm) != FALSE) {
+      textH = static_cast<int>(tm.tmHeight);
+    }
+    if (oldFont != nullptr) {
+      SelectObject(hdc, oldFont);
+    }
+    ReleaseDC(hEdit, hdc);
+  }
+
+  const UiTheme::DialogRect tr = UiTheme::ComputeEditTextRect(
+      static_cast<int>(rc.right - rc.left),
+      static_cast<int>(rc.bottom - rc.top), textH, padX);
+  RECT rcFmt{tr.left, tr.top, tr.right, tr.bottom};
+  SendMessageW(hEdit, EM_SETRECT, 0, reinterpret_cast<LPARAM>(&rcFmt));
+}
+
+void ApplyAllOptionsEditPadding(HWND hwndDlg, const OptionsDlgContext *ctx) {
+  if (hwndDlg == nullptr || ctx == nullptr)
+    return;
+  const int pad = MulDiv(6, static_cast<int>(ctx->dpi), 96);
+  ApplyEditVerticalCenter(GetDlgItem(hwndDlg, IDC_EDT_B64_ALPHABET), pad);
+  ApplyEditVerticalCenter(GetDlgItem(hwndDlg, IDC_EDT_B64_PAD), 0);
+  ApplyEditVerticalCenter(GetDlgItem(hwndDlg, IDC_EDT_B64_PREVIEW), pad);
+  ApplyEditVerticalCenter(GetDlgItem(hwndDlg, IDC_EDT_ENC_HEX_PREVIEW), pad);
+  ApplyEditVerticalCenter(GetDlgItem(hwndDlg, IDC_EDT_ENC_URL_PREVIEW), pad);
+  ApplyEditVerticalCenter(GetDlgItem(hwndDlg, IDC_EDT_HASH_PREVIEW), pad);
+  ApplyEditVerticalCenter(GetDlgItem(hwndDlg, IDC_EDT_TIME_PREVIEW), pad);
+}
+
+void SyncBase64PadLayout(HWND hwndDlg, const OptionsDlgContext *ctx,
+                         bool page1Visible) {
+  HWND hCombo = GetDlgItem(hwndDlg, IDC_CMB_B64_PAD);
+  HWND hPad = GetDlgItem(hwndDlg, IDC_EDT_B64_PAD);
+  if (hCombo == nullptr || hPad == nullptr || ctx == nullptr)
+    return;
+
+  const bool isCustom =
+      (SendMessageW(hCombo, CB_GETCURSEL, 0, 0) == 3);
+
+  if (ctx->initPadComboRect.right > ctx->initPadComboRect.left) {
+    RECT rcCli{};
+    GetClientRect(hwndDlg, &rcCli);
+    const int minW = (ctx->minClientW > 0) ? ctx->minClientW : ctx->initClientW;
+    const int deltaW =
+        (std::max)(minW, static_cast<int>(rcCli.right - rcCli.left)) -
+        ctx->initClientW;
+    const UiTheme::DialogRect fullCombo = UiTheme::ComputeAnchoredRect(
+        ctx->initPadComboRect, deltaW, 0,
+        UiTheme::kAnchorLeft | UiTheme::kAnchorTop | UiTheme::kAnchorRight);
+    const int gap = MulDiv(4, static_cast<int>(ctx->dpi), 96);
+    const UiTheme::SplitControlRects split = UiTheme::ComputeSplitComboRects(
+        fullCombo, ctx->initPadEditW, gap, isCustom);
+
+    SetWindowPos(hCombo, nullptr, split.primary.left, split.primary.top,
+                 split.primary.right - split.primary.left,
+                 split.primary.bottom - split.primary.top,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+    if (isCustom) {
+      SetWindowPos(hPad, nullptr, split.aux.left, split.aux.top,
+                   split.aux.right - split.aux.left, ctx->initPadEditH,
+                   SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+  }
+
+  const bool showPad = page1Visible && isCustom;
+  ShowWindow(hPad, showPad ? SW_SHOW : SW_HIDE);
+  EnableWindow(hPad, showPad ? TRUE : FALSE);
+  if (showPad) {
+    ApplyEditVerticalCenter(hPad, 0);
+  }
+}
+
+void LayoutOptionsDialog(HWND hwndDlg, const OptionsDlgContext *ctx,
+                         int clientW, int clientH) {
+  if (ctx == nullptr || ctx->anchors.empty() || hwndDlg == nullptr ||
+      !IsWindow(hwndDlg)) {
+    return;
+  }
+
+  const int minW = (ctx->minClientW > 0) ? ctx->minClientW : ctx->initClientW;
+  const int minH = (ctx->minClientH > 0) ? ctx->minClientH : ctx->initClientH;
+  const int deltaW = (std::max)(minW, clientW) - ctx->initClientW;
+  const int deltaH = (std::max)(minH, clientH) - ctx->initClientH;
+
+  HDWP hdwp = BeginDeferWindowPos(static_cast<int>(ctx->anchors.size()));
+  for (const auto &a : ctx->anchors) {
+    HWND hCtrl = GetDlgItem(hwndDlg, a.ctrlId);
+    if (hCtrl == nullptr)
+      continue;
+    const UiTheme::DialogRect r =
+        UiTheme::ComputeAnchoredRect(a.initRect, deltaW, deltaH, a.flags);
+    const int w = r.right - r.left;
+    const int h = r.bottom - r.top;
+    if (hdwp != nullptr) {
+      hdwp = DeferWindowPos(hdwp, hCtrl, nullptr, r.left, r.top, w, h,
+                            SWP_NOZORDER | SWP_NOACTIVATE);
+    } else {
+      SetWindowPos(hCtrl, nullptr, r.left, r.top, w, h,
+                   SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+  }
+  if (hdwp != nullptr) {
+    EndDeferWindowPos(hdwp);
+  }
+  const bool onPage1 =
+      (SendDlgItemMessageW(hwndDlg, IDC_OPT_NAV, LB_GETCURSEL, 0, 0) == 1);
+  SyncBase64PadLayout(hwndDlg, ctx, onPage1);
+  ApplyAllOptionsEditPadding(hwndDlg, ctx);
+  RedrawWindow(hwndDlg, nullptr, nullptr,
+               RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+}
+
+void SetOptionsInlineNotice(HWND hwndDlg, OptionsDlgContext *ctx,
+                            OptNoticeKind kind, const std::wstring &msg) {
+  if (ctx != nullptr) {
+    ctx->noticeKind = kind;
+  }
+  HWND hErr = GetDlgItem(hwndDlg, IDC_LBL_OPT_ERROR);
+  if (hErr != nullptr) {
+    SetWindowTextW(hErr, msg.c_str());
+    InvalidateRect(hErr, nullptr, TRUE);
+  }
+}
+
+void ShowOptionsPage(HWND hwndDlg, int pageIndex, OptionsDlgContext *ctx) {
+  if (ctx != nullptr) {
+    ctx->currentPage = pageIndex;
+  }
+  auto setGroup = [hwndDlg](const int *ids, size_t count, bool show) {
+    const int cmd = show ? SW_SHOW : SW_HIDE;
+    for (size_t i = 0; i < count; ++i) {
+      HWND h = GetDlgItem(hwndDlg, ids[i]);
+      if (h != nullptr)
+        ShowWindow(h, cmd);
+    }
+  };
+
+  setGroup(kPage0Controls, _countof(kPage0Controls), pageIndex == 0);
+  setGroup(kPage1Controls, _countof(kPage1Controls), pageIndex == 1);
+  setGroup(kPage2Controls, _countof(kPage2Controls), pageIndex == 2);
+  setGroup(kPage3Controls, _countof(kPage3Controls), pageIndex == 3);
+
+  // In Fluent mode, card backgrounds & section titles are painted cleanly in
+  // WM_ERASEBKGND, so native wire-frame GroupBoxes and etched divider stay hidden.
+  if (ctx != nullptr && ctx->theme.useFluent) {
+    setGroup(kAllGroupBoxes, _countof(kAllGroupBoxes), false);
+    if (HWND hDiv = GetDlgItem(hwndDlg, IDC_OPT_DIVIDER))
+      ShowWindow(hDiv, SW_HIDE);
+  }
+
+  static const wchar_t *kPageTitles[kOptPageCount] = {
+      L"JSON & TreeView",
+      L"Base64",
+      L"Encoding",
+      L"Hash & Time",
+  };
+  static const wchar_t *kPageSubtitles[kOptPageCount] = {
+      L"Formatting, syntax tolerance, and JSON TreeView docking preferences.",
+      L"Custom 64-character alphabet presets, padding mode, line wrap, and strict decoding.",
+      L"Hexadecimal byte formatting, URL space rules, and HTML entity escaping.",
+      L"Cryptographic digest output style and timestamp conversion defaults.",
+  };
+  if (pageIndex >= 0 && pageIndex < kOptPageCount) {
+    SetDlgItemTextW(hwndDlg, IDC_LBL_OPT_PAGE_TITLE, kPageTitles[pageIndex]);
+    SetDlgItemTextW(hwndDlg, IDC_LBL_OPT_PAGE_SUBTITLE,
+                    kPageSubtitles[pageIndex]);
+  }
+
+  SyncBase64PadLayout(hwndDlg, ctx, pageIndex == 1);
+  InvalidateRect(hwndDlg, nullptr, TRUE);
+}
+
+int WrapValueToComboIndex(int lineWrap) noexcept {
+  if (lineWrap == 64)
+    return 1;
+  if (lineWrap == 76)
+    return 2;
+  return 0;
+}
+
+int ComboIndexToWrapValue(int idx) noexcept {
+  if (idx == 1)
+    return 64;
+  if (idx == 2)
+    return 76;
+  return 0;
+}
+
+std::string ReadDlgUtf8(HWND hwndDlg, int ctrlId) {
+  HWND h = GetDlgItem(hwndDlg, ctrlId);
+  if (h == nullptr)
+    return {};
+  const int len = GetWindowTextLengthW(h);
+  if (len <= 0)
+    return {};
+  std::wstring buf(static_cast<size_t>(len) + 1, L'\0');
+  GetWindowTextW(h, &buf[0], len + 1);
+  buf.resize(static_cast<size_t>(len));
+  return utf16_to_utf8(buf);
+}
+
+Base64Options ReadBase64FromDialog(HWND hwndDlg) {
+  Base64Options opt;
+  const int presetSel = static_cast<int>(
+      SendDlgItemMessageW(hwndDlg, IDC_CMB_B64_PRESET, CB_GETCURSEL, 0, 0));
+  opt.preset = (presetSel >= 0 && presetSel <= 6)
+                   ? static_cast<Base64Preset>(presetSel)
+                   : Base64Preset::kCustom;
+
+  std::string rawAlpha = ReadDlgUtf8(hwndDlg, IDC_EDT_B64_ALPHABET);
+  // Strip accidental CR/LF from multiline edit box
+  std::string cleanAlpha;
+  cleanAlpha.reserve(rawAlpha.size());
+  for (char c : rawAlpha) {
+    if (c != '\r' && c != '\n')
+      cleanAlpha.push_back(c);
+  }
+  opt.alphabet = std::move(cleanAlpha);
+
+  const std::string padStr = ReadDlgUtf8(hwndDlg, IDC_EDT_B64_PAD);
+  const int padSel = static_cast<int>(
+      SendDlgItemMessageW(hwndDlg, IDC_CMB_B64_PAD, CB_GETCURSEL, 0, 0));
+  if (padSel == 1) {
+    opt.emitPadding = false;
+    opt.padChar = '=';
+  } else if (padSel == 2) {
+    opt.emitPadding = true;
+    opt.padChar = '.';
+  } else if (padSel == 3) {
+    opt.emitPadding = true;
+    opt.padChar = padStr.empty() ? '\0' : padStr[0];
+  } else {
+    opt.emitPadding = true;
+    opt.padChar = '=';
+  }
+
+  const int wrapSel = static_cast<int>(
+      SendDlgItemMessageW(hwndDlg, IDC_CMB_B64_WRAP, CB_GETCURSEL, 0, 0));
+  opt.lineWrap = ComboIndexToWrapValue(wrapSel);
+  opt.strictDecode =
+      (IsDlgButtonChecked(hwndDlg, IDC_CHK_B64_STRICT) == BST_CHECKED);
+  return opt;
+}
+
+void UpdateBase64Preview(HWND hwndDlg, OptionsDlgContext *ctx) {
+  const Base64Options b64 = ReadBase64FromDialog(hwndDlg);
+  const Base64Validation val =
+      ValidateBase64Config(b64.alphabet, b64.emitPadding, b64.padChar);
+
+  if (ctx != nullptr) {
+    ctx->b64Valid = val.ok;
+  }
+
+  if (val.ok) {
+    SetDlgItemTextW(hwndDlg, IDC_LBL_B64_STATUS, L"\x2713 64/64 Valid");
+    const std::string preview = MimeTools::base64_encode_ex("emjstool", b64);
+    SetDlgItemTextW(hwndDlg, IDC_EDT_B64_PREVIEW, utf8_to_utf16(preview).c_str());
+  } else {
+    std::wstring countStatus =
+        L"\x26A0 " + std::to_wstring(b64.alphabet.size()) + L"/64 Invalid";
+    SetDlgItemTextW(hwndDlg, IDC_LBL_B64_STATUS, countStatus.c_str());
+    const std::string compactErr =
+        UiTheme::FormatCompactBase64Error(val, b64.alphabet.size());
+    SetDlgItemTextW(hwndDlg, IDC_EDT_B64_PREVIEW,
+                    utf8_to_utf16(compactErr).c_str());
+  }
+  HWND hStatus = GetDlgItem(hwndDlg, IDC_LBL_B64_STATUS);
+  if (hStatus != nullptr) {
+    InvalidateRect(hStatus, nullptr, TRUE);
+  }
+  const bool onPage1 =
+      (SendDlgItemMessageW(hwndDlg, IDC_OPT_NAV, LB_GETCURSEL, 0, 0) == 1);
+  SyncBase64PadLayout(hwndDlg, ctx, onPage1);
+}
+
+void UpdateEncodingPreview(HWND hwndDlg) {
+  HexOptions hexOpt;
+  hexOpt.uppercase =
+      (SendDlgItemMessageW(hwndDlg, IDC_CMB_HEX_CASE, CB_GETCURSEL, 0, 0) == 0);
+  hexOpt.separator = static_cast<HexSeparator>(
+      SendDlgItemMessageW(hwndDlg, IDC_CMB_HEX_SEP, CB_GETCURSEL, 0, 0));
+  const std::string hexOut = MimeTools::hex_encode_ex("Hi!", hexOpt);
+  SetDlgItemTextW(hwndDlg, IDC_EDT_ENC_HEX_PREVIEW,
+                  utf8_to_utf16(hexOut).c_str());
+
+  UrlOptions urlOpt;
+  urlOpt.spaceAsPlus =
+      (SendDlgItemMessageW(hwndDlg, IDC_CMB_URL_SPACE, CB_GETCURSEL, 0, 0) == 1);
+  const std::string urlOut = MimeTools::url_encode_ex("a b", urlOpt);
+  SetDlgItemTextW(hwndDlg, IDC_EDT_ENC_URL_PREVIEW,
+                  utf8_to_utf16(urlOut).c_str());
+}
+
+void UpdateHashTimePreview(HWND hwndDlg) {
+  const HashOutputFormat fmt = static_cast<HashOutputFormat>(
+      SendDlgItemMessageW(hwndDlg, IDC_CMB_HASH_FMT, CB_GETCURSEL, 0, 0));
+  const std::string raw =
+      HashTools::ComputeHashBytes(BCRYPT_MD5_ALGORITHM, "hello");
+  const std::string digest = MimeTools::format_hash_digest(raw, fmt);
+  SetDlgItemTextW(hwndDlg, IDC_EDT_HASH_PREVIEW,
+                  utf8_to_utf16(digest).c_str());
+
+  TimeOptions timeOpt;
+  timeOpt.useUtc =
+      (SendDlgItemMessageW(hwndDlg, IDC_CMB_TIME_TZ, CB_GETCURSEL, 0, 0) == 1);
+  timeOpt.dateFormat = static_cast<TimeDateFormat>(
+      SendDlgItemMessageW(hwndDlg, IDC_CMB_TIME_FMT, CB_GETCURSEL, 0, 0));
+  const TimeTools::ConvertResult tr =
+      TimeTools::TimestampToDateEx("1700000000", timeOpt);
+  SetDlgItemTextW(hwndDlg, IDC_EDT_TIME_PREVIEW,
+                  utf8_to_utf16(tr.ok ? tr.value : tr.error).c_str());
+}
+
+void ApplyOptionsToDialog(HWND hwndDlg, const PluginOptions &opt,
+                          OptionsDlgContext *ctx) {
+  ctx->suppressB64Events = true;
+
+  // Page 0: JSON & TreeView
+  const int radioId = (opt.eolMode == 1)
+                          ? IDC_RDO_EOL_WIN
+                          : (opt.eolMode == 2 ? IDC_RDO_EOL_UNIX
+                                              : IDC_RDO_EOL_AUTO);
+  CheckRadioButton(hwndDlg, IDC_RDO_EOL_AUTO, IDC_RDO_EOL_UNIX, radioId);
+  CheckDlgButton(hwndDlg, IDC_CHK_ALLOW_JSON5,
+                 opt.allowJson5 ? BST_CHECKED : BST_UNCHECKED);
+  CheckDlgButton(hwndDlg, IDC_CHK_ENSURE_ASCII,
+                 opt.ensureAscii ? BST_CHECKED : BST_UNCHECKED);
+  CheckDlgButton(hwndDlg, IDC_CHK_MIN_KEEP_COMMENTS,
+                 opt.minKeepComments ? BST_CHECKED : BST_UNCHECKED);
+  int indentRadioId = IDC_RDO_INDENT_4;
+  if (!opt.formatUseSpaces) {
+    indentRadioId = IDC_RDO_INDENT_TAB;
+  } else {
+    const int snapped = NormalizeIndentSpaces(opt.formatSpaces);
+    if (snapped == 2)
+      indentRadioId = IDC_RDO_INDENT_2;
+    else if (snapped == 8)
+      indentRadioId = IDC_RDO_INDENT_8;
+    else
+      indentRadioId = IDC_RDO_INDENT_4;
+  }
+  CheckRadioButton(hwndDlg, IDC_RDO_INDENT_2, IDC_RDO_INDENT_TAB,
+                   indentRadioId);
+  CheckDlgButton(hwndDlg, IDC_CHK_FORMAT_KEEP_INDENT,
+                 opt.formatKeepIndent ? BST_CHECKED : BST_UNCHECKED);
+  SendDlgItemMessageW(hwndDlg, IDC_CMB_TREE_DOCK, CB_SETCURSEL,
+                      static_cast<WPARAM>(opt.treeDockPos), 0);
+
+  // Page 1: Base64
+  SendDlgItemMessageW(hwndDlg, IDC_CMB_B64_PRESET, CB_SETCURSEL,
+                      static_cast<WPARAM>(opt.base64.preset), 0);
+  SetDlgItemTextW(hwndDlg, IDC_EDT_B64_ALPHABET,
+                  utf8_to_utf16(opt.base64.alphabet).c_str());
+  if (!opt.base64.emitPadding) {
+    SendDlgItemMessageW(hwndDlg, IDC_CMB_B64_PAD, CB_SETCURSEL, 1, 0);
+    SetDlgItemTextW(hwndDlg, IDC_EDT_B64_PAD, L"*");
+  } else if (opt.base64.padChar == '=') {
+    SendDlgItemMessageW(hwndDlg, IDC_CMB_B64_PAD, CB_SETCURSEL, 0, 0);
+    SetDlgItemTextW(hwndDlg, IDC_EDT_B64_PAD, L"*");
+  } else if (opt.base64.padChar == '.') {
+    SendDlgItemMessageW(hwndDlg, IDC_CMB_B64_PAD, CB_SETCURSEL, 2, 0);
+    SetDlgItemTextW(hwndDlg, IDC_EDT_B64_PAD, L"*");
+  } else {
+    SendDlgItemMessageW(hwndDlg, IDC_CMB_B64_PAD, CB_SETCURSEL, 3, 0);
+    wchar_t padBuf[2]{
+        static_cast<wchar_t>(static_cast<unsigned char>(opt.base64.padChar)),
+        L'\0'};
+    SetDlgItemTextW(hwndDlg, IDC_EDT_B64_PAD, padBuf);
+  }
+  SendDlgItemMessageW(hwndDlg, IDC_CMB_B64_WRAP, CB_SETCURSEL,
+                      WrapValueToComboIndex(opt.base64.lineWrap), 0);
+  CheckDlgButton(hwndDlg, IDC_CHK_B64_STRICT,
+                 opt.base64.strictDecode ? BST_CHECKED : BST_UNCHECKED);
+
+  // Page 2: Encoding
+  SendDlgItemMessageW(hwndDlg, IDC_CMB_HEX_CASE, CB_SETCURSEL,
+                      opt.hex.uppercase ? 0 : 1, 0);
+  SendDlgItemMessageW(hwndDlg, IDC_CMB_HEX_SEP, CB_SETCURSEL,
+                      static_cast<WPARAM>(opt.hex.separator), 0);
+  SendDlgItemMessageW(hwndDlg, IDC_CMB_URL_SPACE, CB_SETCURSEL,
+                      opt.url.spaceAsPlus ? 1 : 0, 0);
+  CheckDlgButton(hwndDlg, IDC_CHK_URL_DECODE_PLUS,
+                 opt.url.decodePlusAsSpace ? BST_CHECKED : BST_UNCHECKED);
+  CheckDlgButton(hwndDlg, IDC_CHK_HTML_NON_ASCII,
+                 opt.html.encodeNonAscii ? BST_CHECKED : BST_UNCHECKED);
+
+  // Page 3: Hash & Time
+  SendDlgItemMessageW(hwndDlg, IDC_CMB_HASH_FMT, CB_SETCURSEL,
+                      static_cast<WPARAM>(opt.hash.format), 0);
+  SendDlgItemMessageW(hwndDlg, IDC_CMB_HASH_ACT, CB_SETCURSEL,
+                      static_cast<WPARAM>(opt.hash.action), 0);
+  SendDlgItemMessageW(hwndDlg, IDC_CMB_TIME_TZ, CB_SETCURSEL,
+                      opt.time.useUtc ? 1 : 0, 0);
+  SendDlgItemMessageW(hwndDlg, IDC_CMB_TIME_FMT, CB_SETCURSEL,
+                      static_cast<WPARAM>(opt.time.dateFormat), 0);
+  SendDlgItemMessageW(hwndDlg, IDC_CMB_TIME_UNIT, CB_SETCURSEL,
+                      static_cast<WPARAM>(opt.time.timestampUnit), 0);
+
+  ctx->suppressB64Events = false;
+  SetOptionsInlineNotice(hwndDlg, ctx, OptNoticeKind::kNone, L"");
+  UpdateBase64Preview(hwndDlg, ctx);
+  UpdateEncodingPreview(hwndDlg);
+  UpdateHashTimePreview(hwndDlg);
+}
+
+void PopulateCombo(HWND hwndDlg, int ctrlId, const wchar_t *const *items,
+                   size_t count) {
+  HWND h = GetDlgItem(hwndDlg, ctrlId);
+  if (h == nullptr)
+    return;
+  SendMessageW(h, CB_RESETCONTENT, 0, 0);
+  for (size_t i = 0; i < count; ++i) {
+    SendMessageW(h, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(items[i]));
+  }
+}
+
+} // namespace
+
 INT_PTR CALLBACK MyCFrame::OptionsDlgProc(HWND hwndDlg, UINT uMsg,
                                           WPARAM wParam, LPARAM lParam) {
   try {
-    MyCFrame *pFrame = reinterpret_cast<MyCFrame *>(
+    OptionsDlgContext *ctx = reinterpret_cast<OptionsDlgContext *>(
         GetWindowLongPtrW(hwndDlg, GWLP_USERDATA));
 
     switch (uMsg) {
     case WM_INITDIALOG: {
-      pFrame = reinterpret_cast<MyCFrame *>(lParam);
+      ctx = reinterpret_cast<OptionsDlgContext *>(lParam);
       SetWindowLongPtrW(hwndDlg, GWLP_USERDATA, lParam);
-      if (pFrame != nullptr) {
-        pFrame->LoadOptions();
-        HWND host = pFrame->GetHostHwnd();
-        if (host != nullptr && IsWindow(host)) {
-          Editor_Info(host, EI_WM_INITDIALOG,
-                      reinterpret_cast<LPARAM>(hwndDlg));
-        }
-        const EmJsonOptions &opt = pFrame->m_options;
-        const int radioId = (opt.eolMode == 1)
-                                ? IDC_RDO_EOL_WIN
-                                : (opt.eolMode == 2 ? IDC_RDO_EOL_UNIX
-                                                    : IDC_RDO_EOL_AUTO);
-        CheckRadioButton(hwndDlg, IDC_RDO_EOL_AUTO, IDC_RDO_EOL_UNIX, radioId);
-        CheckDlgButton(hwndDlg, IDC_CHK_MIN_KEEP_COMMENTS,
-                       opt.minKeepComments ? BST_CHECKED : BST_UNCHECKED);
-        CheckDlgButton(hwndDlg, IDC_CHK_FORMAT_USE_SPACES,
-                       opt.formatUseSpaces ? BST_CHECKED : BST_UNCHECKED);
-        SendDlgItemMessageW(hwndDlg, IDC_EDT_FORMAT_SPACES, EM_SETLIMITTEXT, 2,
-                            0);
-        SetDlgItemInt(hwndDlg, IDC_EDT_FORMAT_SPACES, opt.formatSpaces, FALSE);
-        EnableWindow(GetDlgItem(hwndDlg, IDC_EDT_FORMAT_SPACES),
-                     opt.formatUseSpaces ? TRUE : FALSE);
-        CheckDlgButton(hwndDlg, IDC_CHK_FORMAT_KEEP_INDENT,
-                       opt.formatKeepIndent ? BST_CHECKED : BST_UNCHECKED);
+      if (ctx == nullptr || ctx->frame == nullptr)
+        return TRUE;
+
+      MyCFrame *pFrame = ctx->frame;
+      pFrame->LoadOptions();
+      pFrame->SyncHostThemeAndDpi(pFrame->GetHostHwnd());
+      ctx->isVeryDark = pFrame->m_isVeryDark;
+      ctx->highContrast = pFrame->QueryHighContrast();
+      ctx->dpi = pFrame->m_nDpi;
+      ctx->theme = UiTheme::ResolveOptionsTheme(ctx->isVeryDark,
+                                                ctx->highContrast);
+
+      HWND host = pFrame->GetHostHwnd();
+      if (host != nullptr && IsWindow(host)) {
+        Editor_Info(host, EI_WM_INITDIALOG, reinterpret_cast<LPARAM>(hwndDlg));
       }
+
+      if (ctx->theme.useFluent) {
+        ctx->canvasBrush =
+            CreateSolidBrush(static_cast<COLORREF>(ctx->theme.canvasBack));
+        ctx->sidebarBrush =
+            CreateSolidBrush(static_cast<COLORREF>(ctx->theme.sidebarBack));
+        ctx->cardBrush =
+            CreateSolidBrush(static_cast<COLORREF>(ctx->theme.cardBack));
+      }
+
+      const int dpiInt = static_cast<int>(ctx->dpi);
+      ctx->monoFont = CreateFontW(-MulDiv(9, dpiInt, 72), 0, 0, 0, FW_NORMAL,
+                                  FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                  OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                  CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN,
+                                  L"Consolas");
+      ctx->titleFont = CreateFontW(-MulDiv(13, dpiInt, 72), 0, 0, 0,
+                                   FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                                   DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                                   CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                   DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+      ctx->sectionFont = CreateFontW(-MulDiv(9, dpiInt, 72), 0, 0, 0,
+                                     FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                                     DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                                     CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                     DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+      ctx->navBoldFont = CreateFontW(-MulDiv(9, dpiInt, 72), 0, 0, 0,
+                                     FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                                     DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                                     CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                     DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+
+      if (ctx->titleFont != nullptr) {
+        SendDlgItemMessageW(hwndDlg, IDC_LBL_OPT_PAGE_TITLE, WM_SETFONT,
+                            reinterpret_cast<WPARAM>(ctx->titleFont), TRUE);
+      }
+      if (ctx->monoFont != nullptr) {
+        const int kMonoCtrls[] = {
+            IDC_EDT_B64_ALPHABET, IDC_EDT_B64_PAD, IDC_EDT_B64_PREVIEW,
+            IDC_EDT_ENC_HEX_PREVIEW, IDC_EDT_ENC_URL_PREVIEW,
+            IDC_EDT_HASH_PREVIEW, IDC_EDT_TIME_PREVIEW,
+        };
+        for (int id : kMonoCtrls) {
+          SendDlgItemMessageW(hwndDlg, id, WM_SETFONT,
+                              reinterpret_cast<WPARAM>(ctx->monoFont), TRUE);
+        }
+      }
+
+      // Load crisp multi-DPI navigation icons matching host theme
+      const int navIconSz = IconUtils::SelectMenuIconSizeForDpi(ctx->dpi);
+      const UINT kNavIconLight[kOptPageCount] = {
+          IDI_MENU_TREE_LIGHT,
+          IDI_MENU_B64_ENC_LIGHT,
+          IDI_MENU_MIME_LIGHT,
+          IDI_MENU_HASH_LIGHT,
+      };
+      const UINT kNavIconDark[kOptPageCount] = {
+          IDI_MENU_TREE_DARK,
+          IDI_MENU_B64_ENC_DARK,
+          IDI_MENU_MIME_DARK,
+          IDI_MENU_HASH_DARK,
+      };
+      for (int i = 0; i < kOptPageCount; ++i) {
+        const UINT iconId = IconUtils::ResolveThemeIconId(
+            kNavIconLight[i], kNavIconDark[i], ctx->isVeryDark);
+        ctx->navIcons[i] = static_cast<HICON>(LoadImageW(
+            EEGetInstanceHandle(), MAKEINTRESOURCEW(iconId), IMAGE_ICON,
+            navIconSz, navIconSz, LR_DEFAULTCOLOR));
+      }
+
+      // Left navigation items (owner-drawn Fluent pills + icons)
+      HWND hNav = GetDlgItem(hwndDlg, IDC_OPT_NAV);
+      if (hNav != nullptr) {
+        const wchar_t *kNavItems[kOptPageCount] = {
+            L"JSON & TreeView",
+            L"Base64",
+            L"Encoding",
+            L"Hash & Time",
+        };
+        for (const wchar_t *item : kNavItems) {
+          SendMessageW(hNav, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item));
+        }
+        SendMessageW(hNav, LB_SETITEMHEIGHT, 0, pFrame->ScaleDpi(34));
+        SendMessageW(hNav, LB_SETCURSEL, 0, 0);
+        SetWindowSubclass(hNav, OptionsNavSubclassProc, kOptNavSubclassId,
+                          reinterpret_cast<DWORD_PTR>(ctx));
+      }
+
+      // Input limits for Base64 fields
+      SendDlgItemMessageW(hwndDlg, IDC_EDT_B64_PAD, EM_SETLIMITTEXT, 1, 0);
+      SendDlgItemMessageW(hwndDlg, IDC_EDT_B64_ALPHABET, EM_SETLIMITTEXT, 80, 0);
+
+      // Populate ComboBoxes
+      const wchar_t *kDockItems[] = {L"Right", L"Left", L"Bottom"};
+      PopulateCombo(hwndDlg, IDC_CMB_TREE_DOCK, kDockItems,
+                    _countof(kDockItems));
+
+      const wchar_t *kB64Presets[] = {
+          L"Standard (RFC 4648)",
+          L"URL & Filename Safe (JWT)",
+          L"MIME (RFC 2045, 76 wrap)",
+          L"PEM (RFC 1421, 64 wrap)",
+          L"Unix crypt(3)",
+          L"IMAP Mailbox (RFC 3501)",
+          L"Custom",
+      };
+      PopulateCombo(hwndDlg, IDC_CMB_B64_PRESET, kB64Presets,
+                    _countof(kB64Presets));
+
+      const wchar_t *kB64Padding[] = {
+          L"Standard (=)",
+          L"None (no padding)",
+          L"Dot (.)",
+          L"Custom",
+      };
+      PopulateCombo(hwndDlg, IDC_CMB_B64_PAD, kB64Padding,
+                    _countof(kB64Padding));
+
+      const wchar_t *kB64Wraps[] = {L"None", L"64 (PEM)", L"76 (MIME)"};
+      PopulateCombo(hwndDlg, IDC_CMB_B64_WRAP, kB64Wraps, _countof(kB64Wraps));
+
+      const wchar_t *kHexCase[] = {L"UPPERCASE (4A 6F)", L"lowercase (4a 6f)"};
+      PopulateCombo(hwndDlg, IDC_CMB_HEX_CASE, kHexCase, _countof(kHexCase));
+
+      const wchar_t *kHexSep[] = {
+          L"Space (48 65 6C)",
+          L"None (48656C)",
+          L"Colon (48:65:6C)",
+          L"\\x Escape (\\x48\\x65)",
+          L"C Array (0x48, 0x65)",
+      };
+      PopulateCombo(hwndDlg, IDC_CMB_HEX_SEP, kHexSep, _countof(kHexSep));
+
+      const wchar_t *kUrlSpace[] = {L"%20 (RFC 3986)", L"+ (Form)"};
+      PopulateCombo(hwndDlg, IDC_CMB_URL_SPACE, kUrlSpace, _countof(kUrlSpace));
+
+      const wchar_t *kHashFmt[] = {L"Lowercase Hex", L"UPPERCASE Hex",
+                                   L"Base64 (Standard)"};
+      PopulateCombo(hwndDlg, IDC_CMB_HASH_FMT, kHashFmt, _countof(kHashFmt));
+
+      const wchar_t *kHashAct[] = {L"Replace selection",
+                                   L"Copy to clipboard (keep text)"};
+      PopulateCombo(hwndDlg, IDC_CMB_HASH_ACT, kHashAct, _countof(kHashAct));
+
+      const wchar_t *kTimeTz[] = {L"Local Time", L"UTC"};
+      PopulateCombo(hwndDlg, IDC_CMB_TIME_TZ, kTimeTz, _countof(kTimeTz));
+
+      const wchar_t *kTimeFmt[] = {L"YYYY-MM-DD HH:MM:SS",
+                                   L"ISO 8601 (T...Z / ±HH:MM)"};
+      PopulateCombo(hwndDlg, IDC_CMB_TIME_FMT, kTimeFmt, _countof(kTimeFmt));
+
+      const wchar_t *kTimeUnit[] = {L"Auto", L"Always Seconds (10-digit)",
+                                    L"Always Milliseconds (13-digit)"};
+      PopulateCombo(hwndDlg, IDC_CMB_TIME_UNIT, kTimeUnit, _countof(kTimeUnit));
+
+      CaptureOptionsAnchors(hwndDlg, ctx);
+      ApplyOptionsToDialog(hwndDlg, pFrame->m_options, ctx);
+      ApplyAllOptionsEditPadding(hwndDlg, ctx);
+      ShowOptionsPage(hwndDlg, 0, ctx);
       return TRUE;
     }
+    case WM_MEASUREITEM: {
+      LPMEASUREITEMSTRUCT pmis =
+          reinterpret_cast<LPMEASUREITEMSTRUCT>(lParam);
+      if (pmis != nullptr && pmis->CtlID == IDC_OPT_NAV && ctx != nullptr) {
+        pmis->itemHeight =
+            static_cast<UINT>(MulDiv(34, static_cast<int>(ctx->dpi), 96));
+        return TRUE;
+      }
+      break;
+    }
+    case WM_DRAWITEM: {
+      LPDRAWITEMSTRUCT pdis = reinterpret_cast<LPDRAWITEMSTRUCT>(lParam);
+      if (pdis != nullptr && pdis->CtlID == IDC_OPT_NAV && ctx != nullptr) {
+        if (pdis->itemID == static_cast<UINT>(-1))
+          return TRUE;
+        HDC hdc = pdis->hDC;
+        const RECT rcItem = pdis->rcItem;
+        const bool selected = (pdis->itemState & ODS_SELECTED) != 0;
+        const bool hovered =
+            (!selected && static_cast<int>(pdis->itemID) == ctx->navHoverIndex);
+
+        if (ctx->theme.useFluent) {
+          FillRect(hdc, &rcItem, ctx->sidebarBrush);
+
+          if (selected || hovered) {
+            const int insetX = MulDiv(4, static_cast<int>(ctx->dpi), 96);
+            const int insetY = MulDiv(2, static_cast<int>(ctx->dpi), 96);
+            const int rad = MulDiv(5, static_cast<int>(ctx->dpi), 96);
+            RECT rcPill{rcItem.left + insetX, rcItem.top + insetY,
+                        rcItem.right - insetX, rcItem.bottom - insetY};
+            HGDIOBJ oldBrush = SelectObject(hdc, GetStockObject(DC_BRUSH));
+            HGDIOBJ oldPen = SelectObject(hdc, GetStockObject(NULL_PEN));
+            SetDCBrushColor(hdc, static_cast<COLORREF>(
+                                     selected ? ctx->theme.navSelectedBack
+                                              : ctx->theme.navHoverBack));
+            RoundRect(hdc, rcPill.left, rcPill.top, rcPill.right, rcPill.bottom,
+                      rad, rad);
+            SelectObject(hdc, oldPen);
+            SelectObject(hdc, oldBrush);
+
+            if (selected) {
+              const int barW = MulDiv(3, static_cast<int>(ctx->dpi), 96);
+              const int barH = MulDiv(16, static_cast<int>(ctx->dpi), 96);
+              const int barX = rcPill.left;
+              const int barY =
+                  rcPill.top + ((rcPill.bottom - rcPill.top) - barH) / 2;
+              HGDIOBJ ob = SelectObject(hdc, GetStockObject(DC_BRUSH));
+              HGDIOBJ op = SelectObject(hdc, GetStockObject(NULL_PEN));
+              SetDCBrushColor(hdc, static_cast<COLORREF>(ctx->theme.accent));
+              RoundRect(hdc, barX, barY, barX + barW, barY + barH, barW, barW);
+              SelectObject(hdc, op);
+              SelectObject(hdc, ob);
+            }
+          }
+
+          // Navigation icon
+          const int iconSz = MulDiv(16, static_cast<int>(ctx->dpi), 96);
+          const int iconX = rcItem.left + MulDiv(14, static_cast<int>(ctx->dpi), 96);
+          const int iconY =
+              rcItem.top + ((rcItem.bottom - rcItem.top) - iconSz) / 2;
+          if (pdis->itemID < kOptPageCount &&
+              ctx->navIcons[pdis->itemID] != nullptr) {
+            DrawIconEx(hdc, iconX, iconY, ctx->navIcons[pdis->itemID], iconSz,
+                       iconSz, 0, nullptr, DI_NORMAL);
+          }
+
+          wchar_t text[128]{};
+          SendMessageW(pdis->hwndItem, LB_GETTEXT, pdis->itemID,
+                       reinterpret_cast<LPARAM>(text));
+          RECT rcText = rcItem;
+          rcText.left = rcItem.left + MulDiv(38, static_cast<int>(ctx->dpi), 96);
+          rcText.right = rcItem.right - MulDiv(8, static_cast<int>(ctx->dpi), 96);
+
+          HFONT useFont =
+              (selected && ctx->navBoldFont != nullptr)
+                  ? ctx->navBoldFont
+                  : reinterpret_cast<HFONT>(SendMessageW(hwndDlg, WM_GETFONT, 0, 0));
+          HGDIOBJ oldFont = (useFont != nullptr) ? SelectObject(hdc, useFont) : nullptr;
+          SetBkMode(hdc, TRANSPARENT);
+          SetTextColor(hdc, static_cast<COLORREF>(ctx->theme.bodyText));
+          DrawTextW(hdc, text, -1, &rcText,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+          if (oldFont != nullptr)
+            SelectObject(hdc, oldFont);
+        } else {
+          // High Contrast fallback
+          FillRect(hdc, &rcItem,
+                   GetSysColorBrush(selected ? COLOR_HIGHLIGHT : COLOR_WINDOW));
+          wchar_t text[128]{};
+          SendMessageW(pdis->hwndItem, LB_GETTEXT, pdis->itemID,
+                       reinterpret_cast<LPARAM>(text));
+          RECT rcText = rcItem;
+          rcText.left += MulDiv(10, static_cast<int>(ctx->dpi), 96);
+          SetBkMode(hdc, TRANSPARENT);
+          SetTextColor(hdc, GetSysColor(selected ? COLOR_HIGHLIGHTTEXT
+                                                 : COLOR_WINDOWTEXT));
+          DrawTextW(hdc, text, -1, &rcText,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        }
+        return TRUE;
+      }
+      break;
+    }
+    case WM_ERASEBKGND: {
+      if (ctx != nullptr && ctx->theme.useFluent && ctx->canvasBrush != nullptr) {
+        HDC hdc = reinterpret_cast<HDC>(wParam);
+        RECT rcCli{};
+        GetClientRect(hwndDlg, &rcCli);
+        FillRect(hdc, &rcCli, ctx->canvasBrush);
+
+        const int footerY =
+            (ctx->footerTopOffset > 0)
+                ? (rcCli.bottom - ctx->footerTopOffset)
+                : rcCli.bottom;
+
+        // Sidebar surface + right vertical hairline
+        if (ctx->sidebarBrush != nullptr && ctx->sidebarWidthPx > 0) {
+          RECT rcSide{0, 0, ctx->sidebarWidthPx, footerY};
+          FillRect(hdc, &rcSide, ctx->sidebarBrush);
+
+          HPEN hSepPen = CreatePen(
+              PS_SOLID, 1, static_cast<COLORREF>(ctx->theme.sidebarSep));
+          if (hSepPen != nullptr) {
+            HGDIOBJ oldPen = SelectObject(hdc, hSepPen);
+            MoveToEx(hdc, ctx->sidebarWidthPx, 0, nullptr);
+            LineTo(hdc, ctx->sidebarWidthPx, footerY);
+            SelectObject(hdc, oldPen);
+            DeleteObject(hSepPen);
+          }
+        }
+
+        // Full-width footer divider hairline
+        if (footerY > 0 && footerY < rcCli.bottom) {
+          HPEN hDivPen = CreatePen(
+              PS_SOLID, 1, static_cast<COLORREF>(ctx->theme.divider));
+          if (hDivPen != nullptr) {
+            HGDIOBJ oldPen = SelectObject(hdc, hDivPen);
+            MoveToEx(hdc, 0, footerY, nullptr);
+            LineTo(hdc, rcCli.right, footerY);
+            SelectObject(hdc, oldPen);
+            DeleteObject(hDivPen);
+          }
+        }
+
+        // Paint rounded Fluent cards & section titles for the active page
+        const int *grpIds = kPage0Groups;
+        size_t grpCount = _countof(kPage0Groups);
+        if (ctx->currentPage == 1) {
+          grpIds = kPage1Groups;
+          grpCount = _countof(kPage1Groups);
+        } else if (ctx->currentPage == 2) {
+          grpIds = kPage2Groups;
+          grpCount = _countof(kPage2Groups);
+        } else if (ctx->currentPage == 3) {
+          grpIds = kPage3Groups;
+          grpCount = _countof(kPage3Groups);
+        }
+
+        const int rad = MulDiv(6, static_cast<int>(ctx->dpi), 96);
+        const int titlePadX = MulDiv(12, static_cast<int>(ctx->dpi), 96);
+        const int titlePadY = MulDiv(7, static_cast<int>(ctx->dpi), 96);
+        HPEN hCardPen = CreatePen(
+            PS_SOLID, 1, static_cast<COLORREF>(ctx->theme.cardBorder));
+        HGDIOBJ oldPen = (hCardPen != nullptr) ? SelectObject(hdc, hCardPen)
+                                               : nullptr;
+        HGDIOBJ oldBrush =
+            (ctx->cardBrush != nullptr) ? SelectObject(hdc, ctx->cardBrush)
+                                        : nullptr;
+        HGDIOBJ oldFont = (ctx->sectionFont != nullptr)
+                              ? SelectObject(hdc, ctx->sectionFont)
+                              : nullptr;
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, static_cast<COLORREF>(ctx->theme.sectionText));
+
+        for (size_t i = 0; i < grpCount; ++i) {
+          HWND hGrp = GetDlgItem(hwndDlg, grpIds[i]);
+          if (hGrp == nullptr)
+            continue;
+          RECT rcGrp{};
+          if (GetWindowRect(hGrp, &rcGrp) == FALSE)
+            continue;
+          MapWindowPoints(nullptr, hwndDlg, reinterpret_cast<LPPOINT>(&rcGrp),
+                          2);
+          RoundRect(hdc, rcGrp.left, rcGrp.top, rcGrp.right, rcGrp.bottom, rad,
+                    rad);
+
+          wchar_t cap[128]{};
+          GetWindowTextW(hGrp, cap, static_cast<int>(_countof(cap)));
+          const std::wstring cleanCap = UnescapeMnemonics(cap);
+          RECT rcTitle{rcGrp.left + titlePadX, rcGrp.top + titlePadY,
+                       rcGrp.right - titlePadX, rcGrp.bottom};
+          DrawTextW(hdc, cleanCap.c_str(), -1, &rcTitle,
+                    DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+        }
+
+        if (oldFont != nullptr)
+          SelectObject(hdc, oldFont);
+        if (oldBrush != nullptr)
+          SelectObject(hdc, oldBrush);
+        if (oldPen != nullptr)
+          SelectObject(hdc, oldPen);
+        if (hCardPen != nullptr)
+          DeleteObject(hCardPen);
+
+        // Subtle 3-2-1 diagonal dot resize grip in the bottom-right corner
+        if (!IsZoomed(hwndDlg)) {
+          const int dpiInt = static_cast<int>(ctx->dpi);
+          const int dot = MulDiv(2, dpiInt, 96);
+          const int step = MulDiv(4, dpiInt, 96);
+          const int margin = MulDiv(4, dpiInt, 96);
+          HGDIOBJ gb = SelectObject(hdc, GetStockObject(DC_BRUSH));
+          HGDIOBJ gp = SelectObject(hdc, GetStockObject(NULL_PEN));
+          SetDCBrushColor(hdc, static_cast<COLORREF>(ctx->theme.cardBorder));
+          for (int row = 0; row < 3; ++row) {
+            for (int col = 0; col <= row; ++col) {
+              const int x = rcCli.right - margin - dot - (row - col) * step;
+              const int y = rcCli.bottom - margin - dot - col * step;
+              Ellipse(hdc, x, y, x + dot + 1, y + dot + 1);
+            }
+          }
+          SelectObject(hdc, gp);
+          SelectObject(hdc, gb);
+        }
+
+        return TRUE;
+      }
+      break;
+    }
+    case WM_NOTIFY: {
+      LPNMHDR pnm = reinterpret_cast<LPNMHDR>(lParam);
+      if (pnm != nullptr && pnm->idFrom == IDOK && pnm->code == NM_CUSTOMDRAW &&
+          ctx != nullptr && ctx->theme.useFluent) {
+        LPNMCUSTOMDRAW pCustom = reinterpret_cast<LPNMCUSTOMDRAW>(lParam);
+        if (pCustom->dwDrawStage == CDDS_PREPAINT) {
+          const UINT state = pCustom->uItemState;
+          const uint32_t bg = (state & CDIS_SELECTED)
+                                  ? ctx->theme.accentPressed
+                                  : ((state & CDIS_HOT) ? ctx->theme.accentHover
+                                                        : ctx->theme.accent);
+          const int rad = MulDiv(4, static_cast<int>(ctx->dpi), 96);
+          HDC hdc = pCustom->hdc;
+          HGDIOBJ oldBrush = SelectObject(hdc, GetStockObject(DC_BRUSH));
+          HGDIOBJ oldPen = SelectObject(hdc, GetStockObject(DC_PEN));
+          SetDCBrushColor(hdc, static_cast<COLORREF>(bg));
+          SetDCPenColor(hdc, static_cast<COLORREF>(
+                                 (state & CDIS_FOCUS) ? ctx->theme.titleText
+                                                      : bg));
+          RoundRect(hdc, pCustom->rc.left, pCustom->rc.top, pCustom->rc.right,
+                    pCustom->rc.bottom, rad, rad);
+          SelectObject(hdc, oldPen);
+          SelectObject(hdc, oldBrush);
+
+          wchar_t text[32]{};
+          GetWindowTextW(pnm->hwndFrom, text, static_cast<int>(_countof(text)));
+          HFONT useFont =
+              (ctx->navBoldFont != nullptr)
+                  ? ctx->navBoldFont
+                  : reinterpret_cast<HFONT>(
+                        SendMessageW(hwndDlg, WM_GETFONT, 0, 0));
+          HGDIOBJ oldFont =
+              (useFont != nullptr) ? SelectObject(hdc, useFont) : nullptr;
+          SetBkMode(hdc, TRANSPARENT);
+          SetTextColor(hdc, static_cast<COLORREF>(ctx->theme.accentText));
+          DrawTextW(hdc, text, -1, &pCustom->rc,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+          if (oldFont != nullptr)
+            SelectObject(hdc, oldFont);
+
+          SetWindowLongPtrW(hwndDlg, DWLP_MSGRESULT, CDRF_SKIPDEFAULT);
+          return TRUE;
+        }
+      }
+      break;
+    }
+    case WM_CTLCOLORLISTBOX: {
+      if (ctx != nullptr && ctx->theme.useFluent &&
+          reinterpret_cast<HWND>(lParam) == GetDlgItem(hwndDlg, IDC_OPT_NAV) &&
+          ctx->sidebarBrush != nullptr) {
+        return reinterpret_cast<LRESULT>(ctx->sidebarBrush);
+      }
+      if (ctx != nullptr && ctx->frame != nullptr) {
+        HWND host = ctx->frame->GetHostHwnd();
+        if (host != nullptr && IsWindow(host)) {
+          LRESULT res = Editor_Info(host, EI_WM_CTLCOLOR, wParam);
+          if (res != 0)
+            return res;
+        }
+      }
+      break;
+    }
+    case WM_CTLCOLORSTATIC: {
+      if (ctx != nullptr && ctx->frame != nullptr) {
+        HDC hdc = reinterpret_cast<HDC>(wParam);
+        HWND hCtrl = reinterpret_cast<HWND>(lParam);
+        const int ctrlId = (hCtrl != nullptr) ? GetDlgCtrlID(hCtrl) : 0;
+
+        if (ctx->theme.useFluent && ctx->canvasBrush != nullptr &&
+            ctx->cardBrush != nullptr) {
+          if (ctrlId == IDC_LBL_OPT_PAGE_TITLE) {
+            SetTextColor(hdc, static_cast<COLORREF>(ctx->theme.titleText));
+            SetBkColor(hdc, static_cast<COLORREF>(ctx->theme.canvasBack));
+            return reinterpret_cast<LRESULT>(ctx->canvasBrush);
+          }
+          if (ctrlId == IDC_LBL_OPT_PAGE_SUBTITLE) {
+            SetTextColor(hdc, static_cast<COLORREF>(ctx->theme.subtitleText));
+            SetBkColor(hdc, static_cast<COLORREF>(ctx->theme.canvasBack));
+            return reinterpret_cast<LRESULT>(ctx->canvasBrush);
+          }
+          if (ctrlId == IDC_LBL_OPT_ERROR) {
+            const uint32_t col = (ctx->noticeKind == OptNoticeKind::kInfo)
+                                     ? ctx->theme.infoText
+                                     : ctx->theme.errorText;
+            SetTextColor(hdc, static_cast<COLORREF>(col));
+            SetBkColor(hdc, static_cast<COLORREF>(ctx->theme.canvasBack));
+            return reinterpret_cast<LRESULT>(ctx->canvasBrush);
+          }
+          if (ctrlId == IDC_LBL_B64_STATUS) {
+            SetTextColor(hdc,
+                         static_cast<COLORREF>(ctx->b64Valid
+                                                   ? ctx->theme.okText
+                                                   : ctx->theme.errorText));
+            SetBkColor(hdc, static_cast<COLORREF>(ctx->theme.cardBack));
+            return reinterpret_cast<LRESULT>(ctx->cardBrush);
+          }
+          // All labels, checkboxes, and radio buttons inside cards!
+          SetTextColor(hdc, static_cast<COLORREF>(ctx->theme.bodyText));
+          SetBkColor(hdc, static_cast<COLORREF>(ctx->theme.cardBack));
+          return reinterpret_cast<LRESULT>(ctx->cardBrush);
+        }
+
+        // High Contrast / non-Fluent fallback
+        LRESULT hostRes = 0;
+        HWND host = ctx->frame->GetHostHwnd();
+        if (host != nullptr && IsWindow(host)) {
+          hostRes = Editor_Info(host, EI_WM_CTLCOLOR, wParam);
+        }
+        if (hostRes != 0)
+          return hostRes;
+      }
+      break;
+    }
     case WM_CTLCOLORDLG:
-    case WM_CTLCOLORSTATIC:
     case WM_CTLCOLOREDIT:
     case WM_CTLCOLORBTN: {
-      if (pFrame != nullptr) {
-        HWND host = pFrame->GetHostHwnd();
+      if (ctx != nullptr && ctx->theme.useFluent &&
+          uMsg == WM_CTLCOLORDLG && ctx->canvasBrush != nullptr) {
+        return reinterpret_cast<LRESULT>(ctx->canvasBrush);
+      }
+      if (ctx != nullptr && ctx->frame != nullptr) {
+        HWND host = ctx->frame->GetHostHwnd();
         if (host != nullptr && IsWindow(host)) {
           LRESULT res = Editor_Info(host, EI_WM_CTLCOLOR, wParam);
           if (res != 0)
@@ -1343,52 +2936,219 @@ INT_PTR CALLBACK MyCFrame::OptionsDlgProc(HWND hwndDlg, UINT uMsg,
       break;
     }
     case WM_COMMAND: {
-      if (LOWORD(wParam) == IDC_CHK_FORMAT_USE_SPACES) {
-        const bool checked =
-            (IsDlgButtonChecked(hwndDlg, IDC_CHK_FORMAT_USE_SPACES) ==
-             BST_CHECKED);
-        EnableWindow(GetDlgItem(hwndDlg, IDC_EDT_FORMAT_SPACES),
-                     checked ? TRUE : FALSE);
+      if (ctx == nullptr || ctx->frame == nullptr)
+        break;
+      const WORD id = LOWORD(wParam);
+      const WORD code = HIWORD(wParam);
+
+      if (id == IDC_OPT_NAV && code == LBN_SELCHANGE) {
+        const int sel = static_cast<int>(
+            SendDlgItemMessageW(hwndDlg, IDC_OPT_NAV, LB_GETCURSEL, 0, 0));
+        if (sel >= 0 && sel < kOptPageCount) {
+          ShowOptionsPage(hwndDlg, sel, ctx);
+        }
         return TRUE;
       }
-      if (LOWORD(wParam) == IDOK && pFrame != nullptr) {
-        BOOL translated = FALSE;
-        const UINT spaces =
-            GetDlgItemInt(hwndDlg, IDC_EDT_FORMAT_SPACES, &translated, FALSE);
-        const bool useSpaces =
-            (IsDlgButtonChecked(hwndDlg, IDC_CHK_FORMAT_USE_SPACES) ==
-             BST_CHECKED);
-        if (useSpaces && (!translated || spaces < 1 || spaces > 16)) {
-          MessageBoxW(hwndDlg,
-                      L"Indent spaces must be an integer between 1 and 16.",
-                      L"JSTool Options", MB_OK | MB_ICONWARNING);
-          SetFocus(GetDlgItem(hwndDlg, IDC_EDT_FORMAT_SPACES));
+
+      if (!ctx->suppressB64Events) {
+        if (id == IDC_CMB_B64_PRESET && code == CBN_SELCHANGE) {
+          const int sel = static_cast<int>(SendDlgItemMessageW(
+              hwndDlg, IDC_CMB_B64_PRESET, CB_GETCURSEL, 0, 0));
+          if (sel >= 0 && sel < static_cast<int>(Base64Preset::kCustom)) {
+            Base64Options p =
+                MakeBase64Preset(static_cast<Base64Preset>(sel));
+            ctx->suppressB64Events = true;
+            SetDlgItemTextW(hwndDlg, IDC_EDT_B64_ALPHABET,
+                            utf8_to_utf16(p.alphabet).c_str());
+            SendDlgItemMessageW(hwndDlg, IDC_CMB_B64_PAD, CB_SETCURSEL,
+                                p.emitPadding ? 0 : 1, 0);
+            SendDlgItemMessageW(hwndDlg, IDC_CMB_B64_WRAP, CB_SETCURSEL,
+                                WrapValueToComboIndex(p.lineWrap), 0);
+            ctx->suppressB64Events = false;
+          }
+          SetOptionsInlineNotice(hwndDlg, ctx, OptNoticeKind::kNone, L"");
+          UpdateBase64Preview(hwndDlg, ctx);
+          return TRUE;
+        }
+        if (id == IDC_EDT_B64_ALPHABET && code == EN_CHANGE) {
+          ctx->suppressB64Events = true;
+          SendDlgItemMessageW(hwndDlg, IDC_CMB_B64_PRESET, CB_SETCURSEL,
+                              static_cast<WPARAM>(Base64Preset::kCustom), 0);
+          ctx->suppressB64Events = false;
+          SetOptionsInlineNotice(hwndDlg, ctx, OptNoticeKind::kNone, L"");
+          UpdateBase64Preview(hwndDlg, ctx);
+          return TRUE;
+        }
+        if (id == IDC_CMB_B64_PAD && code == CBN_SELCHANGE) {
+          const int padSel = static_cast<int>(SendDlgItemMessageW(
+              hwndDlg, IDC_CMB_B64_PAD, CB_GETCURSEL, 0, 0));
+          ctx->suppressB64Events = true;
+          SendDlgItemMessageW(hwndDlg, IDC_CMB_B64_PRESET, CB_SETCURSEL,
+                              static_cast<WPARAM>(Base64Preset::kCustom), 0);
+          if (padSel == 3 &&
+              GetWindowTextLengthW(GetDlgItem(hwndDlg, IDC_EDT_B64_PAD)) == 0) {
+            SetDlgItemTextW(hwndDlg, IDC_EDT_B64_PAD, L"*");
+          }
+          ctx->suppressB64Events = false;
+          SetOptionsInlineNotice(hwndDlg, ctx, OptNoticeKind::kNone, L"");
+          UpdateBase64Preview(hwndDlg, ctx);
+          if (padSel == 3) {
+            HWND hPad = GetDlgItem(hwndDlg, IDC_EDT_B64_PAD);
+            if (hPad != nullptr) {
+              SetFocus(hPad);
+              SendMessageW(hPad, EM_SETSEL, 0, -1);
+            }
+          }
+          return TRUE;
+        }
+        if (id == IDC_EDT_B64_PAD && code == EN_CHANGE) {
+          ctx->suppressB64Events = true;
+          SendDlgItemMessageW(hwndDlg, IDC_CMB_B64_PRESET, CB_SETCURSEL,
+                              static_cast<WPARAM>(Base64Preset::kCustom), 0);
+          ctx->suppressB64Events = false;
+          SetOptionsInlineNotice(hwndDlg, ctx, OptNoticeKind::kNone, L"");
+          UpdateBase64Preview(hwndDlg, ctx);
+          return TRUE;
+        }
+        if (id == IDC_CMB_B64_WRAP && code == CBN_SELCHANGE) {
+          SetOptionsInlineNotice(hwndDlg, ctx, OptNoticeKind::kNone, L"");
+          UpdateBase64Preview(hwndDlg, ctx);
+          return TRUE;
+        }
+      }
+
+      if ((id == IDC_CMB_HEX_CASE || id == IDC_CMB_HEX_SEP ||
+           id == IDC_CMB_URL_SPACE) &&
+          code == CBN_SELCHANGE) {
+        UpdateEncodingPreview(hwndDlg);
+        return TRUE;
+      }
+      if ((id == IDC_CMB_HASH_FMT || id == IDC_CMB_TIME_TZ ||
+           id == IDC_CMB_TIME_FMT) &&
+          code == CBN_SELCHANGE) {
+        UpdateHashTimePreview(hwndDlg);
+        return TRUE;
+      }
+
+      if (id == IDC_BTN_RESET_DEFAULTS) {
+        ApplyOptionsToDialog(hwndDlg, PluginOptions{}, ctx);
+        SetOptionsInlineNotice(
+            hwndDlg, ctx, OptNoticeKind::kInfo,
+            L"Defaults restored \x2014 click OK to save or Cancel to undo.");
+        return TRUE;
+      }
+
+      if (id == IDOK) {
+        const Base64Options b64 = ReadBase64FromDialog(hwndDlg);
+        const Base64Validation val =
+            ValidateBase64Config(b64.alphabet, b64.emitPadding, b64.padChar);
+        if (!val.ok) {
+          SendDlgItemMessageW(hwndDlg, IDC_OPT_NAV, LB_SETCURSEL, 1, 0);
+          ShowOptionsPage(hwndDlg, 1, ctx);
+          SetOptionsInlineNotice(hwndDlg, ctx, OptNoticeKind::kError,
+                                 L"Base64: " + utf8_to_utf16(val.error));
+          MessageBeep(MB_ICONWARNING);
+          const int focusId = (val.error.find("Padding") != std::string::npos)
+                                  ? IDC_EDT_B64_PAD
+                                  : IDC_EDT_B64_ALPHABET;
+          HWND hTarget = GetDlgItem(hwndDlg, focusId);
+          if (hTarget != nullptr) {
+            SetFocus(hTarget);
+            SendMessageW(hTarget, EM_SETSEL, 0, -1);
+          }
           return TRUE;
         }
 
+        PluginOptions &opt = ctx->frame->m_options;
+        // Page 0
         if (IsDlgButtonChecked(hwndDlg, IDC_RDO_EOL_WIN) == BST_CHECKED)
-          pFrame->m_options.eolMode = 1;
+          opt.eolMode = 1;
         else if (IsDlgButtonChecked(hwndDlg, IDC_RDO_EOL_UNIX) == BST_CHECKED)
-          pFrame->m_options.eolMode = 2;
+          opt.eolMode = 2;
         else
-          pFrame->m_options.eolMode = 0;
+          opt.eolMode = 0;
 
-        pFrame->m_options.minKeepComments =
+        opt.allowJson5 =
+            (IsDlgButtonChecked(hwndDlg, IDC_CHK_ALLOW_JSON5) == BST_CHECKED);
+        opt.ensureAscii =
+            (IsDlgButtonChecked(hwndDlg, IDC_CHK_ENSURE_ASCII) == BST_CHECKED);
+        opt.minKeepComments =
             (IsDlgButtonChecked(hwndDlg, IDC_CHK_MIN_KEEP_COMMENTS) ==
              BST_CHECKED);
-        pFrame->m_options.formatUseSpaces = useSpaces;
-        if (useSpaces)
-          pFrame->m_options.formatSpaces = static_cast<int>(spaces);
-        pFrame->m_options.formatKeepIndent =
+        if (IsDlgButtonChecked(hwndDlg, IDC_RDO_INDENT_TAB) == BST_CHECKED) {
+          opt.formatUseSpaces = false;
+        } else {
+          opt.formatUseSpaces = true;
+          if (IsDlgButtonChecked(hwndDlg, IDC_RDO_INDENT_2) == BST_CHECKED)
+            opt.formatSpaces = 2;
+          else if (IsDlgButtonChecked(hwndDlg, IDC_RDO_INDENT_8) == BST_CHECKED)
+            opt.formatSpaces = 8;
+          else
+            opt.formatSpaces = 4;
+        }
+        opt.formatKeepIndent =
             (IsDlgButtonChecked(hwndDlg, IDC_CHK_FORMAT_KEEP_INDENT) ==
              BST_CHECKED);
+        opt.treeDockPos = static_cast<TreeDockPos>(
+            SendDlgItemMessageW(hwndDlg, IDC_CMB_TREE_DOCK, CB_GETCURSEL, 0, 0));
 
-        pFrame->SaveOptions();
+        // Page 1
+        opt.base64 = b64;
+
+        // Page 2
+        opt.hex.uppercase =
+            (SendDlgItemMessageW(hwndDlg, IDC_CMB_HEX_CASE, CB_GETCURSEL, 0,
+                                 0) == 0);
+        opt.hex.separator = static_cast<HexSeparator>(
+            SendDlgItemMessageW(hwndDlg, IDC_CMB_HEX_SEP, CB_GETCURSEL, 0, 0));
+        opt.url.spaceAsPlus =
+            (SendDlgItemMessageW(hwndDlg, IDC_CMB_URL_SPACE, CB_GETCURSEL, 0,
+                                 0) == 1);
+        opt.url.decodePlusAsSpace =
+            (IsDlgButtonChecked(hwndDlg, IDC_CHK_URL_DECODE_PLUS) ==
+             BST_CHECKED);
+        opt.html.encodeNonAscii =
+            (IsDlgButtonChecked(hwndDlg, IDC_CHK_HTML_NON_ASCII) ==
+             BST_CHECKED);
+
+        // Page 3
+        opt.hash.format = static_cast<HashOutputFormat>(
+            SendDlgItemMessageW(hwndDlg, IDC_CMB_HASH_FMT, CB_GETCURSEL, 0, 0));
+        opt.hash.action = static_cast<HashOutputAction>(
+            SendDlgItemMessageW(hwndDlg, IDC_CMB_HASH_ACT, CB_GETCURSEL, 0, 0));
+        opt.time.useUtc =
+            (SendDlgItemMessageW(hwndDlg, IDC_CMB_TIME_TZ, CB_GETCURSEL, 0,
+                                 0) == 1);
+        opt.time.dateFormat = static_cast<TimeDateFormat>(
+            SendDlgItemMessageW(hwndDlg, IDC_CMB_TIME_FMT, CB_GETCURSEL, 0, 0));
+        opt.time.timestampUnit = static_cast<TimestampOutputUnit>(
+            SendDlgItemMessageW(hwndDlg, IDC_CMB_TIME_UNIT, CB_GETCURSEL, 0, 0));
+
+        ctx->frame->SaveOptions();
         EndDialog(hwndDlg, IDOK);
         return TRUE;
       }
-      if (LOWORD(wParam) == IDCANCEL) {
+
+      if (id == IDCANCEL) {
         EndDialog(hwndDlg, IDCANCEL);
+        return TRUE;
+      }
+      break;
+    }
+    case WM_GETMINMAXINFO: {
+      if (ctx != nullptr && ctx->minTrackW > 0 && ctx->minTrackH > 0) {
+        MINMAXINFO *pmmi = reinterpret_cast<MINMAXINFO *>(lParam);
+        if (pmmi != nullptr) {
+          pmmi->ptMinTrackSize.x = ctx->minTrackW;
+          pmmi->ptMinTrackSize.y = ctx->minTrackH;
+          return TRUE;
+        }
+      }
+      break;
+    }
+    case WM_SIZE: {
+      if (wParam != SIZE_MINIMIZED && ctx != nullptr && !ctx->anchors.empty()) {
+        LayoutOptionsDialog(hwndDlg, ctx, LOWORD(lParam), HIWORD(lParam));
         return TRUE;
       }
       break;
@@ -1404,9 +3164,29 @@ INT_PTR CALLBACK MyCFrame::OptionsDlgProc(HWND hwndDlg, UINT uMsg,
 }
 
 bool MyCFrame::ShowOptionsDialog(HWND hwndParent) {
-  return DialogBoxParamW(EEGetInstanceHandle(), MAKEINTRESOURCEW(IDD_OPTIONS),
-                         hwndParent, OptionsDlgProc,
-                         reinterpret_cast<LPARAM>(this)) == IDOK;
+  INITCOMMONCONTROLSEX icex{};
+  icex.dwSize = sizeof(icex);
+  icex.dwICC = ICC_STANDARD_CLASSES;
+  InitCommonControlsEx(&icex);
+
+  const TreeDockPos oldDock = m_options.treeDockPos;
+  OptionsDlgContext ctx;
+  ctx.frame = this;
+  const bool accepted =
+      (DialogBoxParamW(EEGetInstanceHandle(), MAKEINTRESOURCEW(IDD_OPTIONS),
+                       hwndParent, OptionsDlgProc,
+                       reinterpret_cast<LPARAM>(&ctx)) == IDOK);
+
+  if (accepted && m_options.treeDockPos != oldDock &&
+      m_hCustomBar != nullptr && IsWindow(m_hCustomBar)) {
+    HWND host = GetHostHwnd();
+    if (host != nullptr && IsWindow(host)) {
+      Editor_CustomBarClose(host, m_nBarID);
+      ResetCustomBarState();
+      ToggleTreeView(host);
+    }
+  }
+  return accepted;
 }
 
 BOOL MyCFrame::SetProperties(HWND hwnd) {
@@ -1572,19 +3352,19 @@ void MyCFrame::OnCommand(HWND hwndView) {
     ShowOptionsDialog(hwndView);
     break;
   case IDM_B64_ENCODE:
-    MimeTools::EncodeBase64(hwndView);
+    MimeTools::EncodeBase64(hwndView, m_options);
     break;
   case IDM_B64_DECODE:
-    MimeTools::DecodeBase64(hwndView);
+    MimeTools::DecodeBase64(hwndView, m_options);
     break;
   case IDM_URL_ENCODE:
-    MimeTools::EncodeUrl(hwndView);
+    MimeTools::EncodeUrl(hwndView, m_options);
     break;
   case IDM_URL_DECODE:
-    MimeTools::DecodeUrl(hwndView);
+    MimeTools::DecodeUrl(hwndView, m_options);
     break;
   case IDM_HEX_ENCODE:
-    MimeTools::EncodeHex(hwndView);
+    MimeTools::EncodeHex(hwndView, m_options);
     break;
   case IDM_HEX_DECODE:
     MimeTools::DecodeHex(hwndView);
@@ -1593,7 +3373,7 @@ void MyCFrame::OnCommand(HWND hwndView) {
     MimeTools::DecodeSaml(hwndView);
     break;
   case IDM_HTML_ENCODE:
-    MimeTools::EncodeHtml(hwndView);
+    MimeTools::EncodeHtml(hwndView, m_options);
     break;
   case IDM_HTML_DECODE:
     MimeTools::DecodeHtml(hwndView);
@@ -1605,19 +3385,19 @@ void MyCFrame::OnCommand(HWND hwndView) {
     MimeTools::DecodeQP(hwndView);
     break;
   case IDM_MD5:
-    MimeTools::HashMD5(hwndView);
+    MimeTools::HashMD5(hwndView, m_options);
     break;
   case IDM_SHA1:
-    MimeTools::HashSHA1(hwndView);
+    MimeTools::HashSHA1(hwndView, m_options);
     break;
   case IDM_SHA256:
-    MimeTools::HashSHA256(hwndView);
+    MimeTools::HashSHA256(hwndView, m_options);
     break;
   case IDM_SHA512:
-    MimeTools::HashSHA512(hwndView);
+    MimeTools::HashSHA512(hwndView, m_options);
     break;
   case IDM_TIMESTAMP:
-    MimeTools::ConvertTimestamp(hwndView);
+    MimeTools::ConvertTimestamp(hwndView, m_options);
     break;
   case IDM_JSON_FORMAT:
   case IDM_JSON_SORT:
@@ -1668,14 +3448,36 @@ LRESULT CALLBACK MyCFrame::CustomBarProc(HWND hwnd, UINT uMsg, WPARAM wParam,
 
     switch (uMsg) {
     case WM_COMMAND: {
-      if (LOWORD(wParam) == IDC_REFRESH_BUTTON) {
+      const WORD cmdId = LOWORD(wParam);
+      if (cmdId == IDC_REFRESH_BUTTON) {
         if (pFrame != nullptr && pFrame->m_hWndLastView != nullptr &&
             IsWindow(pFrame->m_hWndLastView)) {
           pFrame->UpdateTreeView(pFrame->m_hWndLastView);
         }
         return 0;
       }
-      if (LOWORD(wParam) == IDC_TXT_SEARCH && HIWORD(wParam) == EN_CHANGE) {
+      if (cmdId == IDC_BTN_SEARCH_CLEAR) {
+        if (pFrame != nullptr && pFrame->m_hSearchBox != nullptr &&
+            IsWindow(pFrame->m_hSearchBox)) {
+          SetWindowTextW(pFrame->m_hSearchBox, L"");
+          pFrame->ExecuteSearch(true, false, false);
+          SetFocus(pFrame->m_hSearchBox);
+        }
+        return 0;
+      }
+      if (cmdId == IDC_BTN_SEARCH_PREV) {
+        if (pFrame != nullptr) {
+          pFrame->ExecuteSearch(false, true, true);
+        }
+        return 0;
+      }
+      if (cmdId == IDC_BTN_SEARCH_NEXT) {
+        if (pFrame != nullptr) {
+          pFrame->ExecuteSearch(false, false, true);
+        }
+        return 0;
+      }
+      if (cmdId == IDC_TXT_SEARCH && HIWORD(wParam) == EN_CHANGE) {
         SetTimer(hwnd, kSearchDebounceTimerId, kSearchDebounceMs, nullptr);
         return 0;
       }
@@ -1717,6 +3519,36 @@ LRESULT CALLBACK MyCFrame::CustomBarProc(HWND hwnd, UINT uMsg, WPARAM wParam,
       GetClientRect(hwnd, &rc);
       if (pFrame != nullptr && pFrame->m_hBarBrush != nullptr) {
         FillRect(hdc, &rc, pFrame->m_hBarBrush);
+        if (pFrame->m_barPalette.useCustomDark) {
+          HGDIOBJ oldBrush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+          HPEN hPen = CreatePen(
+              PS_SOLID, 1, static_cast<COLORREF>(pFrame->m_barPalette.btnBorder));
+          if (hPen != nullptr) {
+            HGDIOBJ oldPen = SelectObject(hdc, hPen);
+            if (pFrame->m_hSearchBox != nullptr &&
+                IsWindowVisible(pFrame->m_hSearchBox)) {
+              RECT rcSrch{};
+              GetWindowRect(pFrame->m_hSearchBox, &rcSrch);
+              MapWindowPoints(nullptr, hwnd, reinterpret_cast<LPPOINT>(&rcSrch),
+                              2);
+              InflateRect(&rcSrch, 1, 1);
+              Rectangle(hdc, rcSrch.left, rcSrch.top, rcSrch.right,
+                        rcSrch.bottom);
+            }
+            if (pFrame->m_hTreeView != nullptr &&
+                IsWindowVisible(pFrame->m_hTreeView)) {
+              RECT rcTv{};
+              GetWindowRect(pFrame->m_hTreeView, &rcTv);
+              MapWindowPoints(nullptr, hwnd, reinterpret_cast<LPPOINT>(&rcTv),
+                              2);
+              MoveToEx(hdc, 0, rcTv.top - 1, nullptr);
+              LineTo(hdc, rc.right, rcTv.top - 1);
+            }
+            SelectObject(hdc, oldPen);
+            DeleteObject(hPen);
+          }
+          SelectObject(hdc, oldBrush);
+        }
       } else {
         FillRect(hdc, &rc, reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1));
       }
@@ -1762,7 +3594,133 @@ LRESULT CALLBACK MyCFrame::CustomBarProc(HWND hwnd, UINT uMsg, WPARAM wParam,
     }
     case WM_NOTIFY: {
       LPNMHDR lpnmhdr = reinterpret_cast<LPNMHDR>(lParam);
+      const bool isBarBtn =
+          (lpnmhdr != nullptr &&
+           (lpnmhdr->idFrom == IDC_REFRESH_BUTTON ||
+            lpnmhdr->idFrom == IDC_BTN_SEARCH_CLEAR ||
+            lpnmhdr->idFrom == IDC_BTN_SEARCH_PREV ||
+            lpnmhdr->idFrom == IDC_BTN_SEARCH_NEXT));
+      if (isBarBtn && lpnmhdr->code == NM_CUSTOMDRAW && pFrame != nullptr &&
+          pFrame->m_barPalette.useCustomDark) {
+        LPNMCUSTOMDRAW pCustom = reinterpret_cast<LPNMCUSTOMDRAW>(lParam);
+        if (pCustom->dwDrawStage == CDDS_PREPAINT) {
+          const UINT state = pCustom->uItemState;
+          const bool disabled = (state & CDIS_DISABLED) != 0;
+          const uint32_t bg = disabled
+                                  ? static_cast<uint32_t>(pFrame->m_crBarBack)
+                                  : ((state & CDIS_SELECTED)
+                                         ? pFrame->m_barPalette.btnPressedBack
+                                         : ((state & CDIS_HOT)
+                                                ? pFrame->m_barPalette.btnHoverBack
+                                                : pFrame->m_barPalette.btnBack));
+          const uint32_t border = (!disabled && (state & CDIS_FOCUS))
+                                      ? pFrame->m_barPalette.btnFocusBorder
+                                      : pFrame->m_barPalette.btnBorder;
+          const uint32_t fg = disabled
+                                  ? UiTheme::BlendRgb(
+                                        static_cast<uint32_t>(pFrame->m_crBarBack),
+                                        pFrame->m_barPalette.btnText, 110)
+                                  : pFrame->m_barPalette.btnText;
+
+          HDC hdc = pCustom->hdc;
+          HGDIOBJ oldBrush = SelectObject(hdc, GetStockObject(DC_BRUSH));
+          HGDIOBJ oldPen = SelectObject(hdc, GetStockObject(DC_PEN));
+          SetDCBrushColor(hdc, static_cast<COLORREF>(bg));
+          SetDCPenColor(hdc, static_cast<COLORREF>(border));
+          Rectangle(hdc, pCustom->rc.left, pCustom->rc.top, pCustom->rc.right,
+                    pCustom->rc.bottom);
+          SelectObject(hdc, oldPen);
+          SelectObject(hdc, oldBrush);
+
+          wchar_t text[64]{};
+          GetWindowTextW(lpnmhdr->hwndFrom, text,
+                         static_cast<int>(_countof(text)));
+          HGDIOBJ oldFont = (pFrame->m_hUiFont != nullptr)
+                                ? SelectObject(hdc, pFrame->m_hUiFont)
+                                : nullptr;
+          SetBkMode(hdc, TRANSPARENT);
+          SetTextColor(hdc, static_cast<COLORREF>(fg));
+          DrawTextW(hdc, text, -1, &pCustom->rc,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+          if (oldFont != nullptr) {
+            SelectObject(hdc, oldFont);
+          }
+          return CDRF_SKIPDEFAULT;
+        }
+        return CDRF_DODEFAULT;
+      }
       if (lpnmhdr != nullptr && lpnmhdr->idFrom == IDC_TREE_VIEW) {
+        if (lpnmhdr->code == NM_CUSTOMDRAW && pFrame != nullptr &&
+            pFrame->m_barPalette.useCustomDark) {
+          LPNMTVCUSTOMDRAW pTv = reinterpret_cast<LPNMTVCUSTOMDRAW>(lParam);
+          if (pTv->nmcd.dwDrawStage == CDDS_PREPAINT) {
+            return CDRF_NOTIFYITEMDRAW;
+          }
+          if (pTv->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
+            if ((pTv->nmcd.uItemState & CDIS_SELECTED) != 0) {
+              return CDRF_NOTIFYPOSTPAINT;
+            }
+            return CDRF_DODEFAULT;
+          }
+          if (pTv->nmcd.dwDrawStage == CDDS_ITEMPOSTPAINT) {
+            HWND hTree = lpnmhdr->hwndFrom;
+            HTREEITEM hItem =
+                reinterpret_cast<HTREEITEM>(pTv->nmcd.dwItemSpec);
+            RECT rcText{};
+            if (hItem != nullptr &&
+                TreeView_GetItemRect(hTree, hItem, &rcText, TRUE)) {
+              wchar_t buf[512]{};
+              TVITEMW tvi{};
+              tvi.hItem = hItem;
+              tvi.mask = TVIF_TEXT;
+              tvi.pszText = buf;
+              tvi.cchTextMax = static_cast<int>(_countof(buf));
+              if (TreeView_GetItem(hTree, &tvi)) {
+                const int padX = pFrame->ScaleDpi(2);
+                RECT rcFill = rcText;
+                rcFill.left =
+                    (std::max)(pTv->nmcd.rc.left, rcFill.left - padX);
+                rcFill.right =
+                    (std::min)(pTv->nmcd.rc.right, rcFill.right + padX);
+
+                const bool focused = (GetFocus() == hTree);
+                const uint32_t bg = focused
+                                        ? pFrame->m_barPalette.selFocusBack
+                                        : pFrame->m_barPalette.selBlurBack;
+                const uint32_t fg = focused
+                                        ? pFrame->m_barPalette.selFocusText
+                                        : pFrame->m_barPalette.selBlurText;
+
+                HDC hdc = pTv->nmcd.hdc;
+                HGDIOBJ oldBrush = SelectObject(hdc, GetStockObject(DC_BRUSH));
+                HGDIOBJ oldPen = SelectObject(hdc, GetStockObject(DC_PEN));
+                SetDCBrushColor(hdc, static_cast<COLORREF>(bg));
+                SetDCPenColor(
+                    hdc, static_cast<COLORREF>(
+                             focused ? pFrame->m_barPalette.selFocusBorder
+                                     : bg));
+                Rectangle(hdc, rcFill.left, rcFill.top, rcFill.right,
+                          rcFill.bottom);
+                SelectObject(hdc, oldPen);
+                SelectObject(hdc, oldBrush);
+
+                HGDIOBJ oldFont = (pFrame->m_hUiFont != nullptr)
+                                      ? SelectObject(hdc, pFrame->m_hUiFont)
+                                      : nullptr;
+                SetBkMode(hdc, TRANSPARENT);
+                SetTextColor(hdc, static_cast<COLORREF>(fg));
+                DrawTextW(hdc, buf, -1, &rcText,
+                          DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX |
+                              DT_END_ELLIPSIS);
+                if (oldFont != nullptr) {
+                  SelectObject(hdc, oldFont);
+                }
+              }
+            }
+            return CDRF_DODEFAULT;
+          }
+          return CDRF_DODEFAULT;
+        }
         if (lpnmhdr->code == TVN_ITEMEXPANDINGW) {
           LPNMTREEVIEWW pnmtv = reinterpret_cast<LPNMTREEVIEWW>(lParam);
           if (pnmtv->action == TVE_EXPAND && pFrame != nullptr) {

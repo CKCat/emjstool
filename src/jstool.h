@@ -1,6 +1,8 @@
 #pragma once
 
+#include "plugin_options.h"
 #include "resource.h"
+#include "ui_theme_utils.h"
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -22,14 +24,6 @@
 #define VERIFY(f) _ASSERTE(f)
 #define ETL_FRAME_CLASS_NAME MyCFrame
 #include "etlframe.h"
-
-struct EmJsonOptions {
-  int eolMode = 0; // 0: Auto, 1: Win, 2: Unix
-  bool minKeepComments = false;
-  bool formatUseSpaces = true;
-  int formatSpaces = 4;
-  bool formatKeepIndent = false;
-};
 
 class MyCFrame : public CETLFrame<MyCFrame> {
 public:
@@ -111,6 +105,9 @@ private:
   HWND m_hCustomBar = nullptr;
   HWND m_hTreeView = nullptr;
   HWND m_hSearchBox = nullptr;
+  HWND m_hBtnClear = nullptr;
+  HWND m_hBtnPrev = nullptr;
+  HWND m_hBtnNext = nullptr;
   HWND m_hBtnRefresh = nullptr;
   HWND m_hSearchStatus = nullptr;
   HWND m_hWndLastView = nullptr;
@@ -121,7 +118,7 @@ private:
   bool m_hasValidDoc = false;
   bool m_bOptionsLoaded = false;
 
-  EmJsonOptions m_options;
+  PluginOptions m_options;
   nlohmann::ordered_json m_jsonDoc;
 
   // Search state
@@ -132,18 +129,26 @@ private:
   // DPI, Theme & cached GDI resources
   UINT m_nDpi = 96;
   bool m_isVeryDark = false;
+  bool m_highContrast = false;
   UINT m_cachedIconDpi = 0;
   bool m_cachedIconDark = false;
   HFONT m_hUiFont = nullptr;
   HBRUSH m_hBarBrush = nullptr;
   COLORREF m_crBarBack = RGB(255, 255, 255);
   COLORREF m_crBarText = RGB(0, 0, 0);
+  UiTheme::BarPalette m_barPalette{};
+  std::wstring m_lastParseError;
   std::unordered_map<UINT, HBITMAP> m_menuIconCache;
 
   int ScaleDpi(int px) const noexcept { return MulDiv(px, (int)m_nDpi, 96); }
   HWND GetHostHwnd() const noexcept;
   void ResetCustomBarState() noexcept;
   bool IsImeComposing(HWND hwnd) const;
+  bool QueryHighContrast() const noexcept;
+  static LRESULT CALLBACK SearchBoxSubclassProc(HWND hWnd, UINT uMsg,
+                                                WPARAM wParam, LPARAM lParam,
+                                                UINT_PTR uIdSubclass,
+                                                DWORD_PTR dwRefData);
   void LoadOptions();
   void SaveOptions();
   void SyncHostThemeAndDpi(HWND hwndView);

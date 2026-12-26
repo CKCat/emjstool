@@ -17,8 +17,61 @@ namespace MimeTools {
 namespace {
 
 static constexpr char HEX_UPPER[] = "0123456789ABCDEF";
+static constexpr char HEX_LOWER[] = "0123456789abcdef";
 static constexpr char B64_CHARS[] =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+bool CopyUtf8ToClipboard(HWND hwndOwner, const std::string &textUtf8) {
+  const std::wstring textW = utf8_to_utf16(textUtf8);
+  if (!OpenClipboard(hwndOwner))
+    return false;
+  EmptyClipboard();
+  const size_t bytes = (textW.size() + 1) * sizeof(wchar_t);
+  HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+  bool ok = false;
+  if (hMem != nullptr) {
+    void *ptr = GlobalLock(hMem);
+    if (ptr != nullptr) {
+      memcpy(ptr, textW.c_str(), bytes);
+      GlobalUnlock(hMem);
+      ok = (SetClipboardData(CF_UNICODETEXT, hMem) != nullptr);
+    }
+    if (!ok)
+      GlobalFree(hMem);
+  }
+  CloseClipboard();
+  return ok;
+}
+
+std::array<int8_t, 256> BuildBase64DecodeTable(const std::string &alphabet,
+                                               bool allowUrlSafeAlias) noexcept {
+  std::array<int8_t, 256> t{};
+  for (int i = 0; i < 256; ++i)
+    t[i] = -1;
+  for (size_t i = 0; i < 64 && i < alphabet.size(); ++i) {
+    t[static_cast<unsigned char>(alphabet[i])] = static_cast<int8_t>(i);
+  }
+  if (allowUrlSafeAlias) {
+    if (t[static_cast<unsigned char>('-')] == -1)
+      t[static_cast<unsigned char>('-')] = 62;
+    if (t[static_cast<unsigned char>('_')] == -1)
+      t[static_cast<unsigned char>('_')] = 63;
+  }
+  return t;
+}
+
+std::string ResolveBase64Eol(const PluginOptions &opts,
+                             const std::wstring &sampleText) {
+  if (opts.eolMode == 1)
+    return "\r\n";
+  if (opts.eolMode == 2)
+    return "\n";
+  if (sampleText.find(L"\r\n") != std::wstring::npos)
+    return "\r\n";
+  if (sampleText.find(L'\n') != std::wstring::npos)
+    return "\n";
+  return "\r\n";
+}
 
 constexpr int HexVal(unsigned char c) noexcept {
   if (c >= '0' && c <= '9')
@@ -153,35 +206,92 @@ void RunTextTransform(HWND hwndView, bool requireSelection, Fn &&fn,
 
 // --- Base64 算法实现 ---
 
-std::string base64_encode(const std::string &in) {
-  std::string out;
-  out.reserve(((in.size() + 2) / 3) * 4);
+std::string base64_encode_ex(const std::string &in, const Base64Options &opts,
+                             const std::string &eol) {
+  const bool valid =
+      ValidateBase64Config(opts.alphabet, opts.emitPadding, opts.padChar).ok;
+  const char *alpha = valid ? opts.alphabet.c_str() : kBase64StdAlphabet;
+  const bool emitPad = valid ? opts.emitPadding : true;
+  const char padCh = (valid && opts.padChar != '\0') ? opts.padChar : '=';
+  const int wrap =
+      (opts.lineWrap == 64 || opts.lineWrap == 76) ? opts.lineWrap : 0;
+
+  std::string raw;
+  raw.reserve(((in.size() + 2) / 3) * 4);
   int val = 0, valb = -6;
   for (unsigned char c : in) {
     val = (val << 8) + c;
     valb += 8;
     while (valb >= 0) {
-      out.push_back(B64_CHARS[(val >> valb) & 0x3F]);
+      raw.push_back(alpha[(val >> valb) & 0x3F]);
       valb -= 6;
     }
   }
   if (valb > -6)
-    out.push_back(B64_CHARS[((val << 8) >> (valb + 8)) & 0x3F]);
-  while (out.size() % 4)
-    out.push_back('=');
-  return out;
+    raw.push_back(alpha[((val << 8) >> (valb + 8)) & 0x3F]);
+  if (emitPad) {
+    while (raw.size() % 4 != 0)
+      raw.push_back(padCh);
+  }
+
+  if (wrap <= 0 || raw.size() <= static_cast<size_t>(wrap))
+    return raw;
+
+  const std::string lineSep = eol.empty() ? "\r\n" : eol;
+  std::string wrapped;
+  wrapped.reserve(raw.size() + (raw.size() / static_cast<size_t>(wrap)) * lineSep.size());
+  for (size_t i = 0; i < raw.size(); i += static_cast<size_t>(wrap)) {
+    if (i > 0)
+      wrapped.append(lineSep);
+    wrapped.append(raw, i,
+                   (std::min)(static_cast<size_t>(wrap), raw.size() - i));
+  }
+  return wrapped;
 }
 
-std::string base64_decode(const std::string &in) {
+TransformResult base64_decode_ex(const std::string &in,
+                                 const Base64Options &opts) {
+  const bool valid =
+      ValidateBase64Config(opts.alphabet, opts.emitPadding, opts.padChar).ok;
+  const std::string &alpha = valid ? opts.alphabet : std::string(kBase64StdAlphabet);
+  const bool allowAlias =
+      (opts.preset == Base64Preset::kStandard && !opts.strictDecode);
+  const auto table = BuildBase64DecodeTable(alpha, allowAlias);
+  const char padCh = (valid && opts.padChar != '\0') ? opts.padChar : '=';
+
   std::string out;
   out.reserve((in.size() * 3) / 4);
   int val = 0, valb = -8;
-  for (unsigned char c : in) {
-    if (c == '=')
-      break;
-    const int d = B64_TABLE[c];
-    if (d == -1)
+  bool seenPad = false;
+
+  for (size_t i = 0; i < in.size(); ++i) {
+    const unsigned char c = static_cast<unsigned char>(in[i]);
+    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
       continue;
+    }
+    if (c == static_cast<unsigned char>(padCh) ||
+        (!opts.strictDecode && c == '=')) {
+      seenPad = true;
+      continue;
+    }
+    const int d = table[c];
+    if (d == -1) {
+      if (opts.strictDecode) {
+        return {false, "",
+                "Invalid Base64 character '" +
+                    std::string(1, static_cast<char>(c)) + "' at offset " +
+                    std::to_string(i) + "."};
+      }
+      continue;
+    }
+    if (seenPad) {
+      if (opts.strictDecode) {
+        return {false, "",
+                "Unexpected Base64 character after padding at offset " +
+                    std::to_string(i) + "."};
+      }
+      break;
+    }
     val = (val << 6) + d;
     valb += 6;
     if (valb >= 0) {
@@ -189,17 +299,27 @@ std::string base64_decode(const std::string &in) {
       valb -= 8;
     }
   }
-  return out;
+  return {true, std::move(out), ""};
+}
+
+std::string base64_encode(const std::string &in) {
+  return base64_encode_ex(in, MakeBase64Preset(Base64Preset::kStandard));
+}
+
+std::string base64_decode(const std::string &in) {
+  return base64_decode_ex(in, MakeBase64Preset(Base64Preset::kStandard)).value;
 }
 
 // --- URL 算法实现 ---
 
-std::string url_encode(const std::string &value) {
+std::string url_encode_ex(const std::string &value, const UrlOptions &opts) {
   std::string escaped;
   escaped.reserve(value.size());
   for (unsigned char c : value) {
     if (IsUrlUnreserved(c)) {
       escaped.push_back(static_cast<char>(c));
+    } else if (c == ' ' && opts.spaceAsPlus) {
+      escaped.push_back('+');
     } else {
       escaped.push_back('%');
       escaped.push_back(HEX_UPPER[c >> 4]);
@@ -209,7 +329,7 @@ std::string url_encode(const std::string &value) {
   return escaped;
 }
 
-std::string url_decode(const std::string &value) {
+std::string url_decode_ex(const std::string &value, const UrlOptions &opts) {
   std::string res;
   res.reserve(value.size());
   for (size_t i = 0; i < value.length(); ++i) {
@@ -222,13 +342,21 @@ std::string url_decode(const std::string &value) {
         i += 2;
         continue;
       }
-    } else if (c == '+') {
+    } else if (c == '+' && opts.decodePlusAsSpace) {
       res.push_back(' ');
       continue;
     }
     res.push_back(c);
   }
   return res;
+}
+
+std::string url_encode(const std::string &value) {
+  return url_encode_ex(value, UrlOptions{});
+}
+
+std::string url_decode(const std::string &value) {
+  return url_decode_ex(value, UrlOptions{});
 }
 
 // --- Quoted-Printable 算法实现 ---
@@ -309,38 +437,66 @@ std::string qp_decode(const std::string &in) {
 
 // --- Hex 算法实现 ---
 
-std::string hex_encode(const std::string &in) {
+std::string hex_encode_ex(const std::string &in, const HexOptions &opts) {
   if (in.empty())
     return {};
+  const char *hex = opts.uppercase ? HEX_UPPER : HEX_LOWER;
   std::string out;
-  out.reserve(in.size() * 3 - 1);
+  out.reserve(in.size() * 5);
   for (size_t i = 0; i < in.size(); ++i) {
     const unsigned char c = static_cast<unsigned char>(in[i]);
-    if (i > 0)
-      out.push_back(' ');
-    out.push_back(HEX_UPPER[c >> 4]);
-    out.push_back(HEX_UPPER[c & 0x0F]);
+    switch (opts.separator) {
+    case HexSeparator::kSpace:
+      if (i > 0)
+        out.push_back(' ');
+      break;
+    case HexSeparator::kNone:
+      break;
+    case HexSeparator::kColon:
+      if (i > 0)
+        out.push_back(':');
+      break;
+    case HexSeparator::kBackslashX:
+      out += "\\x";
+      break;
+    case HexSeparator::kCArray:
+      if (i > 0)
+        out += ", ";
+      out += "0x";
+      break;
+    }
+    out.push_back(hex[c >> 4]);
+    out.push_back(hex[c & 0x0F]);
   }
   return out;
 }
 
-std::string hex_decode(const std::string &in) {
+std::string hex_decode_ex(const std::string &in) {
   std::string res;
   res.reserve(in.size() / 2);
   size_t i = 0;
-  auto skipWs = [&]() {
-    while (i < in.size() &&
-           (in[i] == ' ' || in[i] == '\t' || in[i] == '\r' || in[i] == '\n' ||
-            in[i] == '\v' || in[i] == '\f')) {
-      ++i;
+  auto skipDelims = [&]() {
+    while (i < in.size()) {
+      const char ch = in[i];
+      if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\v' ||
+          ch == '\f' || ch == ':' || ch == ',' || ch == ';') {
+        ++i;
+        continue;
+      }
+      if ((ch == '0' || ch == '\\') && i + 1 < in.size() &&
+          (in[i + 1] == 'x' || in[i + 1] == 'X')) {
+        i += 2;
+        continue;
+      }
+      break;
     }
   };
   while (i < in.size()) {
-    skipWs();
+    skipDelims();
     if (i >= in.size())
       break;
     const unsigned char c1 = static_cast<unsigned char>(in[i++]);
-    skipWs();
+    skipDelims();
     if (i >= in.size())
       break;
     const unsigned char c2 = static_cast<unsigned char>(in[i++]);
@@ -352,6 +508,12 @@ std::string hex_decode(const std::string &in) {
   }
   return res;
 }
+
+std::string hex_encode(const std::string &in) {
+  return hex_encode_ex(in, HexOptions{});
+}
+
+std::string hex_decode(const std::string &in) { return hex_decode_ex(in); }
 
 // --- SAML 算法实现 ---
 
@@ -391,7 +553,7 @@ std::string saml_decode(const std::string &in) {
 
 // --- HTML 算法实现 ---
 
-std::string html_encode(const std::string &in) {
+std::string html_encode_ex(const std::string &in, const HtmlOptions &opts) {
   std::string out;
   out.reserve(in.size());
   for (size_t i = 0; i < in.length(); ++i) {
@@ -406,7 +568,7 @@ std::string html_encode(const std::string &in) {
       out += "&quot;";
     else if (c == '\'')
       out += "&apos;";
-    else if (c < 0x80) {
+    else if (c < 0x80 || !opts.encodeNonAscii) {
       out.push_back(static_cast<char>(c));
     } else {
       // UTF-8 to Unicode scalar value with lookahead validation
@@ -458,6 +620,10 @@ std::string html_encode(const std::string &in) {
     }
   }
   return out;
+}
+
+std::string html_encode(const std::string &in) {
+  return html_encode_ex(in, HtmlOptions{});
 }
 
 std::string html_decode(const std::string &in) {
@@ -516,42 +682,120 @@ std::string html_decode(const std::string &in) {
   return out;
 }
 
+// --- Hash 摘要格式化 ---
+
+std::string format_hash_digest(const std::string &rawBytes,
+                               HashOutputFormat fmt) {
+  if (rawBytes.empty())
+    return {};
+  if (fmt == HashOutputFormat::kBase64) {
+    return base64_encode_ex(rawBytes, MakeBase64Preset(Base64Preset::kStandard));
+  }
+  const char *hex =
+      (fmt == HashOutputFormat::kUpperHex) ? HEX_UPPER : HEX_LOWER;
+  std::string out(rawBytes.size() * 2, '\0');
+  for (size_t i = 0; i < rawBytes.size(); ++i) {
+    const unsigned char b = static_cast<unsigned char>(rawBytes[i]);
+    out[i * 2] = hex[b >> 4];
+    out[i * 2 + 1] = hex[b & 0x0F];
+  }
+  return out;
+}
+
 // --- 接口映射 (UI 桥接) ---
 
-void EncodeHtml(HWND hwndView) {
-  RunTextTransform(hwndView, false, html_encode, L"HTML encoded.");
+namespace {
+
+void RunHashAction(HWND hwndView, LPCWSTR algo, LPCWSTR label,
+                   const PluginOptions &opts) {
+  bool ok = false;
+  std::wstring target = GetTargetText(hwndView, true, ok);
+  if (!ok)
+    return;
+  const std::string raw = HashTools::ComputeHashBytes(algo, utf16_to_utf8(target));
+  const std::string digest = format_hash_digest(raw, opts.hash.format);
+  if (digest.empty()) {
+    Editor_SetStatusW(hwndView, L"Hash computation failed.");
+    return;
+  }
+  if (opts.hash.action == HashOutputAction::kCopyToClipboard) {
+    if (CopyUtf8ToClipboard(hwndView, digest)) {
+      std::wstring msg = std::wstring(label) + L" copied: " + utf8_to_utf16(digest);
+      Editor_SetStatusW(hwndView, msg.c_str());
+    } else {
+      Editor_SetStatusW(hwndView, L"Failed to copy hash to clipboard.");
+    }
+    return;
+  }
+  std::wstring doneMsg = std::wstring(label) + L" hash computed.";
+  ReplaceTargetText(hwndView, digest, doneMsg.c_str());
+}
+
+} // namespace
+
+void EncodeHtml(HWND hwndView, const PluginOptions &opts) {
+  RunTextTransform(
+      hwndView, false,
+      [&](const std::string &s) { return html_encode_ex(s, opts.html); },
+      L"HTML encoded.");
 }
 
 void DecodeHtml(HWND hwndView) {
   RunTextTransform(hwndView, false, html_decode, L"HTML decoded.");
 }
 
-void EncodeBase64(HWND hwndView) {
-  RunTextTransform(hwndView, false, base64_encode, L"Base64 encoded.");
+void EncodeBase64(HWND hwndView, const PluginOptions &opts) {
+  bool ok = false;
+  std::wstring target = GetTargetText(hwndView, false, ok);
+  if (!ok)
+    return;
+  const std::string eol = ResolveBase64Eol(opts, target);
+  std::string out = base64_encode_ex(utf16_to_utf8(target), opts.base64, eol);
+  ReplaceTargetText(hwndView, out, L"Base64 encoded.");
 }
 
-void DecodeBase64(HWND hwndView) {
-  RunTextTransform(hwndView, false, base64_decode, L"Base64 decoded.");
+void DecodeBase64(HWND hwndView, const PluginOptions &opts) {
+  bool ok = false;
+  std::wstring target = GetTargetText(hwndView, false, ok);
+  if (!ok)
+    return;
+  const TransformResult res =
+      base64_decode_ex(utf16_to_utf8(target), opts.base64);
+  if (!res.ok) {
+    std::wstring err = L"Base64 Error: " + utf8_to_utf16(res.error);
+    Editor_SetStatusW(hwndView, err.c_str());
+    return;
+  }
+  ReplaceTargetText(hwndView, res.value, L"Base64 decoded.");
 }
 
-void EncodeUrl(HWND hwndView) {
-  RunTextTransform(hwndView, false, url_encode, L"URL encoded.");
+void EncodeUrl(HWND hwndView, const PluginOptions &opts) {
+  RunTextTransform(
+      hwndView, false,
+      [&](const std::string &s) { return url_encode_ex(s, opts.url); },
+      L"URL encoded.");
 }
 
-void DecodeUrl(HWND hwndView) {
-  RunTextTransform(hwndView, false, url_decode, L"URL decoded.");
+void DecodeUrl(HWND hwndView, const PluginOptions &opts) {
+  RunTextTransform(
+      hwndView, false,
+      [&](const std::string &s) { return url_decode_ex(s, opts.url); },
+      L"URL decoded.");
 }
 
 void DecodeSaml(HWND hwndView) {
   RunTextTransform(hwndView, false, saml_decode, L"SAML decoded.");
 }
 
-void EncodeHex(HWND hwndView) {
-  RunTextTransform(hwndView, false, hex_encode, L"Hex encoded.");
+void EncodeHex(HWND hwndView, const PluginOptions &opts) {
+  RunTextTransform(
+      hwndView, false,
+      [&](const std::string &s) { return hex_encode_ex(s, opts.hex); },
+      L"Hex encoded.");
 }
 
 void DecodeHex(HWND hwndView) {
-  RunTextTransform(hwndView, false, hex_decode, L"Hex decoded.");
+  RunTextTransform(hwndView, false, hex_decode_ex, L"Hex decoded.");
 }
 
 void EncodeQP(HWND hwndView) {
@@ -567,31 +811,29 @@ std::string sha1_hash(const std::string &in) { return HashTools::sha1(in); }
 std::string sha256_hash(const std::string &in) { return HashTools::sha256(in); }
 std::string sha512_hash(const std::string &in) { return HashTools::sha512(in); }
 
-void HashMD5(HWND hwndView) {
-  RunTextTransform(hwndView, true, HashTools::md5, L"MD5 hash computed.");
+void HashMD5(HWND hwndView, const PluginOptions &opts) {
+  RunHashAction(hwndView, BCRYPT_MD5_ALGORITHM, L"MD5", opts);
 }
 
-void HashSHA1(HWND hwndView) {
-  RunTextTransform(hwndView, true, HashTools::sha1, L"SHA-1 hash computed.");
+void HashSHA1(HWND hwndView, const PluginOptions &opts) {
+  RunHashAction(hwndView, BCRYPT_SHA1_ALGORITHM, L"SHA-1", opts);
 }
 
-void HashSHA256(HWND hwndView) {
-  RunTextTransform(hwndView, true, HashTools::sha256,
-                   L"SHA-256 hash computed.");
+void HashSHA256(HWND hwndView, const PluginOptions &opts) {
+  RunHashAction(hwndView, BCRYPT_SHA256_ALGORITHM, L"SHA-256", opts);
 }
 
-void HashSHA512(HWND hwndView) {
-  RunTextTransform(hwndView, true, HashTools::sha512,
-                   L"SHA-512 hash computed.");
+void HashSHA512(HWND hwndView, const PluginOptions &opts) {
+  RunHashAction(hwndView, BCRYPT_SHA512_ALGORITHM, L"SHA-512", opts);
 }
 
-void ConvertTimestamp(HWND hwndView) {
+void ConvertTimestamp(HWND hwndView, const PluginOptions &opts) {
   bool ok = false;
   std::wstring target = GetTargetText(hwndView, true, ok);
   if (!ok)
     return;
   TimeTools::ConvertResult res =
-      TimeTools::SmartConvertEx(utf16_to_utf8(target));
+      TimeTools::SmartConvertEx(utf16_to_utf8(target), opts.time);
   if (!res.ok) {
     std::wstring err = L"Timestamp Error: " + utf8_to_utf16(res.error);
     Editor_SetStatusW(hwndView, err.c_str());

@@ -8,6 +8,11 @@
 namespace HashTools {
 
 /**
+ * @brief 使用 Windows CNG API 计算原始二进制摘要字节
+ */
+std::string ComputeHashBytes(LPCWSTR algo, const std::string &input);
+
+/**
  * @brief 使用 Windows CNG API 计算哈希值
  * @param algo 算法标识符 (如 BCRYPT_MD5_ALGORITHM)
  * @param input 输入字符串 (UTF-8)

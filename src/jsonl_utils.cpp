@@ -24,7 +24,7 @@ bool IsBlankRange(const char *first, const char *last) noexcept {
 } // namespace
 
 bool TryParseJsonLines(const std::string &input,
-                       nlohmann::ordered_json &outJson) {
+                       nlohmann::ordered_json &outJson, bool allowJson5) {
   outJson = nlohmann::ordered_json::array();
   if (input.empty())
     return false;
@@ -45,15 +45,16 @@ bool TryParseJsonLines(const std::string &input,
 
     if (!IsBlankRange(first, last)) {
       nlohmann::ordered_json parsed =
-          nlohmann::ordered_json::parse(first, last, nullptr, false, true);
-      if (parsed.is_discarded()) {
+          nlohmann::ordered_json::parse(first, last, nullptr, false,
+                                        allowJson5);
+      if (parsed.is_discarded() && allowJson5) {
         std::string line(first, last);
         std::string fixed = ConvertJson5ToJson(line);
         parsed = nlohmann::ordered_json::parse(fixed, nullptr, false, true);
-        if (parsed.is_discarded()) {
-          outJson.clear();
-          return false;
-        }
+      }
+      if (parsed.is_discarded()) {
+        outJson.clear();
+        return false;
       }
       outJson.push_back(std::move(parsed));
       ++validLinesCount;
@@ -70,7 +71,8 @@ bool TryParseJsonLines(const std::string &input,
 }
 
 bool ProcessJsonLines(const std::string &input, JsonLineMode mode,
-                      std::string &resultUtf8) {
+                      std::string &resultUtf8, bool allowJson5,
+                      bool ensureAscii) {
   if (input.empty())
     return false;
 
@@ -99,24 +101,24 @@ bool ProcessJsonLines(const std::string &input, JsonLineMode mode,
       std::string dumped;
       if (mode == JsonLineMode::kSort) {
         nlohmann::json parsed =
-            nlohmann::json::parse(first, last, nullptr, false, true);
-        if (parsed.is_discarded()) {
+            nlohmann::json::parse(first, last, nullptr, false, allowJson5);
+        if (parsed.is_discarded() && allowJson5) {
           std::string fixed = ConvertJson5ToJson(std::string(first, last));
           parsed = nlohmann::json::parse(fixed, nullptr, false, true);
-          if (parsed.is_discarded())
-            return false;
         }
-        dumped = parsed.dump(-1);
+        if (parsed.is_discarded())
+          return false;
+        dumped = parsed.dump(-1, ' ', ensureAscii);
       } else {
-        nlohmann::ordered_json parsed =
-            nlohmann::ordered_json::parse(first, last, nullptr, false, true);
-        if (parsed.is_discarded()) {
+        nlohmann::ordered_json parsed = nlohmann::ordered_json::parse(
+            first, last, nullptr, false, allowJson5);
+        if (parsed.is_discarded() && allowJson5) {
           std::string fixed = ConvertJson5ToJson(std::string(first, last));
           parsed = nlohmann::ordered_json::parse(fixed, nullptr, false, true);
-          if (parsed.is_discarded())
-            return false;
         }
-        dumped = parsed.dump(-1);
+        if (parsed.is_discarded())
+          return false;
+        dumped = parsed.dump(-1, ' ', ensureAscii);
       }
 
       result.append(dumped);

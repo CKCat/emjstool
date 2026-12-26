@@ -14,10 +14,12 @@ enum class JsonLineMode {
  * 失败时清空 outJson 并返回 false。
  */
 bool TryParseJsonLines(const std::string &input,
-                       nlohmann::ordered_json &outJson);
+                       nlohmann::ordered_json &outJson,
+                       bool allowJson5 = true);
 
 /**
  * @brief 尝试将输入作为 JSON Lines 处理，执行指定的格式化/排序/压缩操作。
  */
 bool ProcessJsonLines(const std::string &input, JsonLineMode mode,
-                      std::string &resultUtf8);
+                      std::string &resultUtf8, bool allowJson5 = true,
+                      bool ensureAscii = false);

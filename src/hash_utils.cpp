@@ -90,7 +90,7 @@ const CachedAlg *GetCachedAlg(LPCWSTR algo) {
 
 } // namespace
 
-std::string ComputeHash(LPCWSTR algo, const std::string &input) {
+std::string ComputeHashBytes(LPCWSTR algo, const std::string &input) {
   const CachedAlg *alg = GetCachedAlg(algo);
   if (alg == nullptr)
     return {};
@@ -126,10 +126,18 @@ std::string ComputeHash(LPCWSTR algo, const std::string &input) {
     return {};
   }
 
-  std::string result(static_cast<size_t>(alg->cbHash) * 2, '\0');
-  for (DWORD i = 0; i < alg->cbHash; ++i) {
-    result[static_cast<size_t>(i) * 2] = kHexLower[hash[i] >> 4];
-    result[static_cast<size_t>(i) * 2 + 1] = kHexLower[hash[i] & 0x0F];
+  return std::string(reinterpret_cast<const char *>(hash.data()), alg->cbHash);
+}
+
+std::string ComputeHash(LPCWSTR algo, const std::string &input) {
+  const std::string raw = ComputeHashBytes(algo, input);
+  if (raw.empty())
+    return {};
+  std::string result(raw.size() * 2, '\0');
+  for (size_t i = 0; i < raw.size(); ++i) {
+    const unsigned char b = static_cast<unsigned char>(raw[i]);
+    result[i * 2] = kHexLower[b >> 4];
+    result[i * 2 + 1] = kHexLower[b & 0x0F];
   }
   return result;
 }

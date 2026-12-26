@@ -28,6 +28,8 @@ add_library(jstool SHARED
     src/hash_utils.cpp
     src/hash_utils.h
     src/icon_utils.h
+    src/ui_theme_utils.h
+    src/plugin_options.h
     src/time_utils.cpp
     src/time_utils.h
     src/tinflate.c
@@ -106,6 +108,24 @@ add_executable(icon_metrics_test tests/icon_metrics_test.cpp)
 target_include_directories(icon_metrics_test PRIVATE src)
 target_link_libraries(icon_metrics_test GTest::gtest_main)
 add_test(NAME IconMetricsTest COMMAND icon_metrics_test)
+
+add_executable(ui_theme_utils_test tests/ui_theme_utils_test.cpp)
+target_include_directories(ui_theme_utils_test PRIVATE src)
+target_link_libraries(ui_theme_utils_test GTest::gtest_main)
+add_test(NAME UiThemeUtilsTest COMMAND ui_theme_utils_test)
+
+add_executable(options_config_test
+    tests/options_config_test.cpp
+    src/mimetools.cpp
+    src/tinflate.c
+    src/hash_utils.cpp
+    src/time_utils.cpp
+    src/jsonl_utils.cpp
+    src/json_utils.cpp
+)
+target_include_directories(options_config_test PRIVATE src src/nlohmann)
+target_link_libraries(options_config_test GTest::gtest_main user32 bcrypt)
+add_test(NAME OptionsConfigTest COMMAND options_config_test)
 
 add_test(NAME HashToolsTest COMMAND hashtools_test)
 add_test(NAME TimeToolsTest COMMAND timetools_test)

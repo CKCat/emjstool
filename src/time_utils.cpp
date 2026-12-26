@@ -56,34 +56,95 @@ bool ParseDigits(const std::string &s, size_t &pos, size_t count, int &out) {
 constexpr long long kUnixEpochFileTimeTicks = 116444736000000000LL;
 constexpr long long kTicksPerSecond = 10000000LL;
 
-bool UnixSecToLocalTm(long long secLL, struct tm &outTm) {
+bool UnixSecToTm(long long secLL, bool useUtc, struct tm &outTm,
+                 int &outTzOffsetMinutes) {
+  outTzOffsetMinutes = 0;
   if (secLL >= 0) {
     time_t sec = static_cast<time_t>(secLL);
-    return localtime_s(&outTm, &sec) == 0;
+    if (useUtc) {
+      return gmtime_s(&outTm, &sec) == 0;
+    }
+    if (localtime_s(&outTm, &sec) != 0)
+      return false;
+    struct tm utcTm {};
+    if (gmtime_s(&utcTm, &sec) == 0) {
+      utcTm.tm_isdst = 0;
+      struct tm localCopy = outTm;
+      localCopy.tm_isdst = 0;
+      time_t u = _mkgmtime(&utcTm);
+      time_t l = _mkgmtime(&localCopy);
+      if (u != -1 && l != -1) {
+        outTzOffsetMinutes = static_cast<int>((l - u) / 60);
+      }
+    }
+    return true;
   }
+
   const long long ticks = kUnixEpochFileTimeTicks + secLL * kTicksPerSecond;
   if (ticks < 0)
     return false;
   FILETIME ft{};
-  ft.dwLowDateTime = static_cast<DWORD>(static_cast<unsigned long long>(ticks) & 0xFFFFFFFFULL);
-  ft.dwHighDateTime = static_cast<DWORD>(static_cast<unsigned long long>(ticks) >> 32);
-  SYSTEMTIME stUtc{}, stLocal{};
+  ft.dwLowDateTime =
+      static_cast<DWORD>(static_cast<unsigned long long>(ticks) & 0xFFFFFFFFULL);
+  ft.dwHighDateTime =
+      static_cast<DWORD>(static_cast<unsigned long long>(ticks) >> 32);
+  SYSTEMTIME stUtc{}, stTarget{};
   if (!FileTimeToSystemTime(&ft, &stUtc))
     return false;
-  if (!SystemTimeToTzSpecificLocalTime(NULL, &stUtc, &stLocal))
-    return false;
+  if (useUtc) {
+    stTarget = stUtc;
+  } else {
+    if (!SystemTimeToTzSpecificLocalTime(nullptr, &stUtc, &stTarget))
+      return false;
+    FILETIME ftLocal{};
+    if (SystemTimeToFileTime(&stTarget, &ftLocal)) {
+      const long long localTicks = static_cast<long long>(
+          (static_cast<unsigned long long>(ftLocal.dwHighDateTime) << 32) |
+          static_cast<unsigned long long>(ftLocal.dwLowDateTime));
+      outTzOffsetMinutes =
+          static_cast<int>((localTicks - ticks) / (kTicksPerSecond * 60LL));
+    }
+  }
   outTm = {};
-  outTm.tm_year = stLocal.wYear - 1900;
-  outTm.tm_mon = stLocal.wMonth - 1;
-  outTm.tm_mday = stLocal.wDay;
-  outTm.tm_hour = stLocal.wHour;
-  outTm.tm_min = stLocal.wMinute;
-  outTm.tm_sec = stLocal.wSecond;
-  outTm.tm_isdst = -1;
+  outTm.tm_year = stTarget.wYear - 1900;
+  outTm.tm_mon = stTarget.wMonth - 1;
+  outTm.tm_mday = stTarget.wDay;
+  outTm.tm_hour = stTarget.wHour;
+  outTm.tm_min = stTarget.wMinute;
+  outTm.tm_sec = stTarget.wSecond;
+  outTm.tm_isdst = useUtc ? 0 : -1;
   return true;
 }
 
-bool LocalTmToUnixSec(struct tm &lt, long long &outSec) {
+bool NaiveTmToUnixSec(struct tm &lt, bool useUtc, long long &outSec) {
+  if (useUtc) {
+    if (lt.tm_year >= 70) {
+      lt.tm_isdst = 0;
+      time_t t = _mkgmtime(&lt);
+      if (t == -1)
+        return false;
+      outSec = static_cast<long long>(t);
+      return true;
+    }
+    if (lt.tm_year < 1601 - 1900)
+      return false;
+    SYSTEMTIME stUtc{};
+    stUtc.wYear = static_cast<WORD>(lt.tm_year + 1900);
+    stUtc.wMonth = static_cast<WORD>(lt.tm_mon + 1);
+    stUtc.wDay = static_cast<WORD>(lt.tm_mday);
+    stUtc.wHour = static_cast<WORD>(lt.tm_hour);
+    stUtc.wMinute = static_cast<WORD>(lt.tm_min);
+    stUtc.wSecond = static_cast<WORD>(lt.tm_sec);
+    FILETIME ft{};
+    if (!SystemTimeToFileTime(&stUtc, &ft))
+      return false;
+    const long long ticks = static_cast<long long>(
+        (static_cast<unsigned long long>(ft.dwHighDateTime) << 32) |
+        static_cast<unsigned long long>(ft.dwLowDateTime));
+    outSec = (ticks - kUnixEpochFileTimeTicks) / kTicksPerSecond;
+    return true;
+  }
+
   if (lt.tm_year >= 70) {
     lt.tm_isdst = -1; // Respect DST rules automatically
     time_t t = std::mktime(&lt);
@@ -101,7 +162,7 @@ bool LocalTmToUnixSec(struct tm &lt, long long &outSec) {
   stLocal.wHour = static_cast<WORD>(lt.tm_hour);
   stLocal.wMinute = static_cast<WORD>(lt.tm_min);
   stLocal.wSecond = static_cast<WORD>(lt.tm_sec);
-  if (!TzSpecificLocalTimeToSystemTime(NULL, &stLocal, &stUtc))
+  if (!TzSpecificLocalTimeToSystemTime(nullptr, &stLocal, &stUtc))
     return false;
   FILETIME ft{};
   if (!SystemTimeToFileTime(&stUtc, &ft))
@@ -113,7 +174,8 @@ bool LocalTmToUnixSec(struct tm &lt, long long &outSec) {
   return true;
 }
 
-ConvertResult TimestampToDateEx(const std::string &raw) {
+ConvertResult TimestampToDateImpl(const std::string &raw,
+                                  const TimeOptions &opts) {
   std::string trimmed = Trim(raw);
   if (trimmed.empty())
     return {true, "", ""};
@@ -154,22 +216,43 @@ ConvertResult TimestampToDateEx(const std::string &raw) {
   }
 
   struct tm lt {};
-  if (!UnixSecToLocalTm(secLL, lt))
+  int tzOffsetMinutes = 0;
+  if (!UnixSecToTm(secLL, opts.useUtc, lt, tzOffsetMinutes))
     return {false, "", "Invalid Range"};
 
+  const bool iso = (opts.dateFormat == TimeDateFormat::kIso8601);
   char baseBuf[32];
-  if (std::strftime(baseBuf, sizeof(baseBuf), "%Y-%m-%d %H:%M:%S", &lt) == 0)
+  if (std::strftime(baseBuf, sizeof(baseBuf),
+                    iso ? "%Y-%m-%dT%H:%M:%S" : "%Y-%m-%d %H:%M:%S",
+                    &lt) == 0) {
     return {false, "", "Invalid Range"};
+  }
 
-  if (fracDigits == 0)
-    return {true, baseBuf, ""};
+  std::string out(baseBuf);
+  if (fracDigits > 0) {
+    char fracBuf[16];
+    std::snprintf(fracBuf, sizeof(fracBuf), ".%0*lld", fracDigits, sub);
+    out += fracBuf;
+  }
 
-  char fracBuf[16];
-  std::snprintf(fracBuf, sizeof(fracBuf), ".%0*lld", fracDigits, sub);
-  return {true, std::string(baseBuf) + fracBuf, ""};
+  if (iso) {
+    if (opts.useUtc) {
+      out.push_back('Z');
+    } else {
+      const char sign = (tzOffsetMinutes >= 0) ? '+' : '-';
+      const int absMin =
+          (tzOffsetMinutes >= 0) ? tzOffsetMinutes : -tzOffsetMinutes;
+      char tzBuf[16];
+      std::snprintf(tzBuf, sizeof(tzBuf), "%c%02d:%02d", sign, absMin / 60,
+                    absMin % 60);
+      out += tzBuf;
+    }
+  }
+  return {true, std::move(out), ""};
 }
 
-ConvertResult DateToTimestampEx(const std::string &raw) {
+ConvertResult DateToTimestampImpl(const std::string &raw,
+                                  const TimeOptions &opts) {
   std::string s = Trim(raw);
   if (s.empty())
     return {true, "", ""};
@@ -267,13 +350,15 @@ ConvertResult DateToTimestampEx(const std::string &raw) {
       return {false, "", "Invalid Date"};
     epochSec = static_cast<long long>(t) - tzOffsetSec;
   } else {
-    if (!LocalTmToUnixSec(lt, epochSec))
+    if (!NaiveTmToUnixSec(lt, opts.useUtc, epochSec))
       return {false, "", "Invalid Date"};
   }
 
-  if (hasFraction) {
-    long long outMs = epochSec * 1000LL;
-    outMs += ms;
+  const bool outputMs =
+      (opts.timestampUnit == TimestampOutputUnit::kMilliseconds) ||
+      (opts.timestampUnit == TimestampOutputUnit::kAuto && hasFraction);
+  if (outputMs) {
+    long long outMs = epochSec * 1000LL + ms;
     return {true, std::to_string(outMs), ""};
   }
   return {true, std::to_string(epochSec), ""};
@@ -281,25 +366,40 @@ ConvertResult DateToTimestampEx(const std::string &raw) {
 
 } // namespace
 
+ConvertResult TimestampToDateEx(const std::string &raw,
+                                const TimeOptions &opts) {
+  return TimestampToDateImpl(raw, opts);
+}
+
+ConvertResult DateToTimestampEx(const std::string &raw,
+                                const TimeOptions &opts) {
+  return DateToTimestampImpl(raw, opts);
+}
+
 std::string TimestampToDate(const std::string &ts_str) {
-  ConvertResult res = TimestampToDateEx(ts_str);
+  ConvertResult res = TimestampToDateImpl(ts_str, TimeOptions{});
   return res.ok ? res.value : res.error;
 }
 
 std::string DateToTimestamp(const std::string &date_str) {
-  ConvertResult res = DateToTimestampEx(date_str);
+  ConvertResult res = DateToTimestampImpl(date_str, TimeOptions{});
   return res.ok ? res.value : res.error;
 }
 
-ConvertResult SmartConvertEx(const std::string &input) {
+ConvertResult SmartConvertEx(const std::string &input,
+                             const TimeOptions &opts) {
   std::string trimmed = Trim(input);
   if (trimmed.empty())
     return {true, "", ""};
 
   if (IsStrictInteger(trimmed))
-    return TimestampToDateEx(trimmed);
+    return TimestampToDateImpl(trimmed, opts);
 
-  return DateToTimestampEx(trimmed);
+  return DateToTimestampImpl(trimmed, opts);
+}
+
+ConvertResult SmartConvertEx(const std::string &input) {
+  return SmartConvertEx(input, TimeOptions{});
 }
 
 std::string SmartConvert(const std::string &input) {
