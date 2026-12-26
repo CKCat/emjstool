@@ -37,6 +37,7 @@ constexpr uint64_t kAsyncParseByteThreshold = 128ull * 1024ull;
 constexpr size_t kAsyncParseCharThreshold = 128u * 1024u;
 constexpr uint32_t kTreeChunkThreshold = 1000;
 constexpr uint32_t kTreeChunkSize = 500;
+constexpr size_t kMaxCachedDocArenas = 4;
 constexpr size_t kMaxExpandAllBudget = 5000;
 constexpr size_t kMaxAutoSyncDocChars = 4u * 1024u * 1024u; // 8 MB UTF-16
 constexpr size_t kMaxFallbackLocateChars = 4u * 1024u * 1024u; // 8 MB UTF-16
@@ -461,6 +462,7 @@ void MyCFrame::EnsureBgWorkerStarted() {
 
       // Parse fields
       uint64_t parseGen = 0;
+      HEEDOC parseDoc = nullptr;
       std::wstring filePath;
       std::wstring docTextW;
       bool stripBom = false;
@@ -488,6 +490,7 @@ void MyCFrame::EnsureBgWorkerStarted() {
         if (state->hasPendingParse) {
           isParseJob = true;
           parseGen = state->pendingParseGen;
+          parseDoc = state->pendingParseDoc;
           filePath = std::move(state->pendingFilePath);
           docTextW = std::move(state->pendingDocTextW);
           stripBom = state->pendingStripBom;
@@ -564,6 +567,7 @@ void MyCFrame::EnsureBgWorkerStarted() {
           }
           state->hasParseResult = true;
           state->parseResultGen = parseGen;
+          state->parseResultDoc = parseDoc;
           state->parseIsEmpty = isEmpty;
           state->parseOk = parseOk;
           state->parseArena = std::move(parsedArena);
@@ -784,12 +788,238 @@ void MyCFrame::ApplySearchResults(uint64_t gen, const std::wstring &query,
   }
 }
 
-void MyCFrame::ApplyParseResult(bool isEmpty, bool parseOk,
+HEEDOC MyCFrame::GetActiveDocHandle(HWND hwndView) const noexcept {
+  HWND target = (hwndView != nullptr && IsWindow(hwndView)) ? hwndView
+                                                            : GetHostHwnd();
+  if (target == nullptr || !IsWindow(target))
+    return nullptr;
+  return reinterpret_cast<HEEDOC>(Editor_Info(target, EI_GET_ACTIVE_DOC, 0));
+}
+
+void MyCFrame::SaveCurrentDocSessionUiState() {
+  if (m_activeTreeDoc == nullptr)
+    return;
+  auto it = m_docTreeSessions.find(m_activeTreeDoc);
+  if (it == m_docTreeSessions.end())
+    return;
+  it->second.outdated = m_docOutdated;
+  if (m_treeArena != nullptr && m_treeArena->IsValid()) {
+    it->second.arena = m_treeArena;
+    it->second.lastUsedSeq = ++m_docSessionSeq;
+  }
+  if (m_hSearchBox != nullptr && IsWindow(m_hSearchBox)) {
+    const int len = GetWindowTextLengthW(m_hSearchBox);
+    if (len > 0) {
+      std::wstring q(static_cast<size_t>(len) + 1, L'\0');
+      GetWindowTextW(m_hSearchBox, &q[0], len + 1);
+      q.resize(static_cast<size_t>(len));
+      it->second.searchQuery = std::move(q);
+    } else {
+      it->second.searchQuery.clear();
+    }
+  }
+}
+
+void MyCFrame::EvictOldCachedArenas(HEEDOC keepDoc) noexcept {
+  for (;;) {
+    size_t cachedCount = 0;
+    HEEDOC victimDoc = nullptr;
+    uint64_t oldestSeq = UINT64_MAX;
+    for (const auto &kv : m_docTreeSessions) {
+      if (kv.second.arena != nullptr && kv.second.arena->IsValid()) {
+        ++cachedCount;
+        if (kv.first != keepDoc && kv.first != m_activeTreeDoc &&
+            kv.second.lastUsedSeq < oldestSeq) {
+          oldestSeq = kv.second.lastUsedSeq;
+          victimDoc = kv.first;
+        }
+      }
+    }
+    if (cachedCount <= kMaxCachedDocArenas || victimDoc == nullptr) {
+      break;
+    }
+    m_docTreeSessions[victimDoc].arena.reset();
+  }
+}
+
+void MyCFrame::PruneClosedDocSessions(HWND hwndView, bool docJustClosed) {
+  HWND target = (hwndView != nullptr && IsWindow(hwndView)) ? hwndView
+                                                            : GetHostHwnd();
+  if (target == nullptr || !IsWindow(target))
+    return;
+  const int docCount =
+      static_cast<int>(Editor_Info(target, EI_GET_DOC_COUNT, 0));
+  std::vector<HEEDOC> liveDocs;
+  if (docCount > 0) {
+    liveDocs.reserve(static_cast<size_t>(docCount));
+    for (int i = 0; i < docCount; ++i) {
+      HEEDOC d = reinterpret_cast<HEEDOC>(
+          Editor_Info(target, EI_INDEX_TO_DOC, static_cast<LPARAM>(i)));
+      if (d != nullptr) {
+        liveDocs.push_back(d);
+      }
+    }
+  }
+  for (auto it = m_docTreeSessions.begin(); it != m_docTreeSessions.end();) {
+    const bool stillLive =
+        (std::find(liveDocs.begin(), liveDocs.end(), it->first) !=
+         liveDocs.end());
+    if (!stillLive) {
+      it = m_docTreeSessions.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  // If EmEditor reused the sole HEEDOC slot for an empty Untitled doc on close, drop it.
+  if (docJustClosed && docCount <= 1) {
+    HEEDOC active = GetActiveDocHandle(target);
+    if (active != nullptr && Editor_GetModified(target) == FALSE &&
+        TryGetDocumentFilePath(target).empty() &&
+        Editor_GetLines(target, POS_LOGICAL_W) <= 1) {
+      m_docTreeSessions.erase(active);
+    }
+  }
+}
+
+void MyCFrame::HideTreeViewForDocSwitch(HWND hwndView) {
+  SaveCurrentDocSessionUiState();
+  m_suppressUserCloseRemoval = true;
+  CloseTreeView(hwndView);
+  m_suppressUserCloseRemoval = false;
+}
+
+void MyCFrame::RestoreTreeFromSession(HWND hwndView, HEEDOC doc) {
+  if (m_hTreeView == nullptr || !IsWindow(m_hTreeView) || doc == nullptr)
+    return;
+  auto it = m_docTreeSessions.find(doc);
+  if (it == m_docTreeSessions.end() || it->second.arena == nullptr ||
+      !it->second.arena->IsValid()) {
+    return;
+  }
+
+  CancelAsyncParse();
+  CancelAsyncSearch();
+  m_pendingDocSync = false;
+  m_pendingCloseIfNonJson = false;
+  m_hWndLastView = hwndView;
+  m_activeTreeDoc = doc;
+  m_hasValidDoc = true;
+  m_docOutdated = it->second.outdated;
+  m_lastParseError.clear();
+  m_lastSearchQuery.clear();
+  m_searchResults.clear();
+  m_searchIndex = 0;
+  m_treeArena = it->second.arena;
+  it->second.lastUsedSeq = ++m_docSessionSeq;
+  m_nodeToTreeItem.assign(m_treeArena->NodeCount(), nullptr);
+  m_treeBuckets.clear();
+  UpdateSearchNavButtons();
+
+  const std::wstring restoredQuery = it->second.searchQuery;
+  {
+    RedrawGuard guard(m_hTreeView, &m_bUpdating);
+    TreeView_DeleteAllItems(m_hTreeView);
+    InsertJsonNode(m_hTreeView, TVI_ROOT, *m_treeArena, 0, &m_nodeToTreeItem);
+    HTREEITEM hRoot = TreeView_GetRoot(m_hTreeView);
+    if (hRoot != nullptr) {
+      TreeView_Expand(m_hTreeView, hRoot, TVE_EXPAND);
+    }
+    if (m_hSearchBox != nullptr && IsWindow(m_hSearchBox)) {
+      SetWindowTextW(m_hSearchBox, restoredQuery.c_str());
+    }
+  }
+
+  if (!restoredQuery.empty()) {
+    ExecuteSearch(true, false, false);
+  } else if (m_docOutdated) {
+    SetSearchStatusText(L"Outdated");
+  } else {
+    SetSearchStatusText(L"");
+  }
+}
+
+void MyCFrame::SyncTreeViewToActiveDoc(HWND hwndView, bool docJustClosed) {
+  HWND target = (hwndView != nullptr && IsWindow(hwndView)) ? hwndView
+                                                            : GetHostHwnd();
+  if (target == nullptr || !IsWindow(target))
+    return;
+
+  if (docJustClosed) {
+    PruneClosedDocSessions(target, true);
+  }
+
+  const bool barOpen =
+      (m_hCustomBar != nullptr && IsWindow(m_hCustomBar));
+  const HEEDOC curDoc = GetActiveDocHandle(target);
+  if (barOpen && curDoc != nullptr && curDoc == m_activeTreeDoc &&
+      !docJustClosed) {
+    return;
+  }
+
+  if (barOpen) {
+    SaveCurrentDocSessionUiState();
+  }
+
+  const auto it = m_docTreeSessions.find(curDoc);
+  const bool bound = (curDoc != nullptr && it != m_docTreeSessions.end());
+  const bool hasCached =
+      (bound && it->second.arena != nullptr && it->second.arena->IsValid());
+  const UiTheme::PerDocTreeAction action =
+      UiTheme::DecidePerDocTreeTransition(barOpen, bound, hasCached);
+
+  switch (action) {
+  case UiTheme::PerDocTreeAction::kHideBar:
+    HideTreeViewForDocSwitch(target);
+    break;
+  case UiTheme::PerDocTreeAction::kOpenAndRestore:
+    if (OpenTreeViewWindow(target)) {
+      RestoreTreeFromSession(target, curDoc);
+    }
+    break;
+  case UiTheme::PerDocTreeAction::kOpenAndParse:
+    if (OpenTreeViewWindow(target)) {
+      m_activeTreeDoc = curDoc;
+      UpdateTreeView(target, false);
+    }
+    break;
+  case UiTheme::PerDocTreeAction::kRestoreInPlace:
+    RestoreTreeFromSession(target, curDoc);
+    break;
+  case UiTheme::PerDocTreeAction::kParseInPlace:
+    m_activeTreeDoc = curDoc;
+    UpdateTreeView(target, false);
+    break;
+  case UiTheme::PerDocTreeAction::kNone:
+  default:
+    break;
+  }
+}
+
+void MyCFrame::ApplyParseResult(HEEDOC parsedDoc, bool isEmpty, bool parseOk,
                                 std::shared_ptr<const JsonTreeArena> arena,
                                 const std::wstring &errW, bool isAutoSync,
                                 bool closeIfNonJson, bool hasSearchQuery) {
+  if (parsedDoc != nullptr) {
+    auto it = m_docTreeSessions.find(parsedDoc);
+    if (it != m_docTreeSessions.end()) {
+      it->second.arena =
+          (parseOk && arena != nullptr && arena->IsValid()) ? arena : nullptr;
+      it->second.outdated = false;
+      it->second.lastUsedSeq = ++m_docSessionSeq;
+      if (it->second.arena != nullptr) {
+        EvictOldCachedArenas(parsedDoc);
+      }
+    }
+  }
+  if (parsedDoc != nullptr && m_activeTreeDoc != nullptr &&
+      parsedDoc != m_activeTreeDoc) {
+    return;
+  }
   if (UiTheme::ShouldCloseTreeAfterDocClose(closeIfNonJson, isEmpty, parseOk,
                                             false, false)) {
+    if (parsedDoc != nullptr) {
+      m_docTreeSessions.erase(parsedDoc);
+    }
     CloseTreeView(m_hWndLastView);
     return;
   }
@@ -897,6 +1127,7 @@ void MyCFrame::ResetCustomBarState() noexcept {
   m_hBtnRefresh = nullptr;
   m_hSearchStatus = nullptr;
   m_nBarID = 0;
+  m_activeTreeDoc = nullptr;
   m_docOutdated = false;
   m_pendingDocSync = false;
   m_pendingCloseIfNonJson = false;
@@ -909,6 +1140,8 @@ void MyCFrame::ResetCustomBarState() noexcept {
 
 void MyCFrame::ReleaseFrameResources() noexcept {
   StopBgWorker();
+  m_docTreeSessions.clear();
+  m_activeTreeDoc = nullptr;
   m_treeArena.reset();
   m_nodeToTreeItem.clear();
   m_nodeToTreeItem.shrink_to_fit();
@@ -1941,6 +2174,7 @@ void MyCFrame::UpdateTreeView(HWND hwndView, bool isAutoSync) {
   if (m_bUpdating)
     return;
 
+  const HEEDOC targetDoc = GetActiveDocHandle(hwndView);
   const bool closeIfNonJson = isAutoSync && m_pendingCloseIfNonJson;
   m_pendingCloseIfNonJson = false;
   m_pendingDocSync = false;
@@ -1953,6 +2187,7 @@ void MyCFrame::UpdateTreeView(HWND hwndView, bool isAutoSync) {
   CancelAsyncParse();
   CancelAsyncSearch();
   m_hWndLastView = hwndView;
+  m_activeTreeDoc = targetDoc;
   m_hasValidDoc = false;
   m_docOutdated = false;
   m_lastParseError.clear();
@@ -2006,8 +2241,8 @@ void MyCFrame::UpdateTreeView(HWND hwndView, bool isAutoSync) {
         return;
       }
       if (diskSize == 0) {
-        ApplyParseResult(true, false, nullptr, L"", isAutoSync, closeIfNonJson,
-                         hasSearchQuery);
+        ApplyParseResult(targetDoc, true, false, nullptr, L"", isAutoSync,
+                         closeIfNonJson, hasSearchQuery);
         return;
       }
       const bool hasSig = (Editor_Info(hwndView, EI_GET_SIGNATURE, 0) != 0);
@@ -2022,6 +2257,7 @@ void MyCFrame::UpdateTreeView(HWND hwndView, bool isAutoSync) {
           std::lock_guard<std::mutex> lock(m_bgState->mtx);
           m_bgState->notifyHwnd = hContainer;
           m_bgState->pendingParseGen = nextGen;
+          m_bgState->pendingParseDoc = targetDoc;
           m_bgState->pendingFilePath = std::move(filePath);
           m_bgState->pendingDocTextW.clear();
           m_bgState->pendingStripBom = hasSig;
@@ -2038,14 +2274,14 @@ void MyCFrame::UpdateTreeView(HWND hwndView, bool isAutoSync) {
       std::string utf8;
       if (ReadUtf8FileDirect(filePath, hasSig, utf8, nullptr, 0)) {
         if (IsWhitespaceOnlyUtf8(utf8)) {
-          ApplyParseResult(true, false, nullptr, L"", isAutoSync,
+          ApplyParseResult(targetDoc, true, false, nullptr, L"", isAutoSync,
                            closeIfNonJson, hasSearchQuery);
           return;
         }
         auto arena = std::make_shared<JsonTreeArena>();
         std::string errUtf8;
         const bool ok = arena->Parse(utf8, m_options.allowJson5, errUtf8);
-        ApplyParseResult(false, ok, ok ? arena : nullptr,
+        ApplyParseResult(targetDoc, false, ok, ok ? arena : nullptr,
                          ok ? L"" : utf8_to_utf16(errUtf8), isAutoSync,
                          closeIfNonJson, hasSearchQuery);
         return;
@@ -2082,8 +2318,8 @@ void MyCFrame::UpdateTreeView(HWND hwndView, bool isAutoSync) {
     return;
   }
   if (IsWhitespaceOnlyW(wText)) {
-    ApplyParseResult(true, false, nullptr, L"", isAutoSync, closeIfNonJson,
-                     hasSearchQuery);
+    ApplyParseResult(targetDoc, true, false, nullptr, L"", isAutoSync,
+                     closeIfNonJson, hasSearchQuery);
     return;
   }
   if (wText.size() >= kAsyncParseCharThreshold && hContainer != nullptr &&
@@ -2097,6 +2333,7 @@ void MyCFrame::UpdateTreeView(HWND hwndView, bool isAutoSync) {
       std::lock_guard<std::mutex> lock(m_bgState->mtx);
       m_bgState->notifyHwnd = hContainer;
       m_bgState->pendingParseGen = nextGen;
+      m_bgState->pendingParseDoc = targetDoc;
       m_bgState->pendingFilePath.clear();
       m_bgState->pendingDocTextW = std::move(wText);
       m_bgState->pendingStripBom = false;
@@ -2113,7 +2350,7 @@ void MyCFrame::UpdateTreeView(HWND hwndView, bool isAutoSync) {
 
   std::string utf8Text;
   if (!TryUtf16ToUtf8(wText, utf8Text)) {
-    ApplyParseResult(false, false, nullptr,
+    ApplyParseResult(targetDoc, false, false, nullptr,
                      L"Document too large or encoding conversion failed.",
                      isAutoSync, closeIfNonJson, hasSearchQuery);
     return;
@@ -2121,16 +2358,14 @@ void MyCFrame::UpdateTreeView(HWND hwndView, bool isAutoSync) {
   auto arena = std::make_shared<JsonTreeArena>();
   std::string errUtf8;
   const bool ok = arena->Parse(utf8Text, m_options.allowJson5, errUtf8);
-  ApplyParseResult(false, ok, ok ? arena : nullptr,
+  ApplyParseResult(targetDoc, false, ok, ok ? arena : nullptr,
                    ok ? L"" : utf8_to_utf16(errUtf8), isAutoSync,
                    closeIfNonJson, hasSearchQuery);
 }
 
-void MyCFrame::ToggleTreeView(HWND hwndView) {
+bool MyCFrame::OpenTreeViewWindow(HWND hwndView) {
   if (m_hCustomBar != nullptr && IsWindow(m_hCustomBar)) {
-    Editor_CustomBarClose(hwndView, m_nBarID);
-    ResetCustomBarState();
-    return;
+    return true;
   }
 
   if (!s_treeClassRegistered) {
@@ -2146,7 +2381,7 @@ void MyCFrame::ToggleTreeView(HWND hwndView) {
     } else {
       Editor_SetStatusW(hwndView,
                         L"Failed to register JSON TreeView window class.");
-      return;
+      return false;
     }
   }
 
@@ -2160,7 +2395,7 @@ void MyCFrame::ToggleTreeView(HWND hwndView) {
       WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS, 0, 0, 240, 400,
       hwndView, nullptr, EEGetInstanceHandle(), nullptr);
   if (hContainer == nullptr)
-    return;
+    return false;
 
   m_hSearchBox = CreateWindowExW(
       WS_EX_CLIENTEDGE, L"EDIT", L"",
@@ -2231,10 +2466,33 @@ void MyCFrame::ToggleTreeView(HWND hwndView) {
   m_nBarID = Editor_CustomBarOpen(hwndView, &cbi);
   if (m_nBarID > 0) {
     m_hCustomBar = cbi.hwndCustomBar;
-    UpdateTreeView(hwndView);
-  } else {
-    DestroyWindow(hContainer);
-    ResetCustomBarState();
+    return true;
+  }
+  DestroyWindow(hContainer);
+  ResetCustomBarState();
+  return false;
+}
+
+void MyCFrame::ToggleTreeView(HWND hwndView) {
+  const HEEDOC curDoc = GetActiveDocHandle(hwndView);
+  if (m_hCustomBar != nullptr && IsWindow(m_hCustomBar)) {
+    if (curDoc != nullptr) {
+      m_docTreeSessions.erase(curDoc);
+    }
+    if (m_activeTreeDoc != nullptr) {
+      m_docTreeSessions.erase(m_activeTreeDoc);
+    }
+    CloseTreeView(hwndView);
+    return;
+  }
+
+  if (curDoc != nullptr) {
+    DocTreeSession &sess = m_docTreeSessions[curDoc];
+    sess.lastUsedSeq = ++m_docSessionSeq;
+  }
+  if (OpenTreeViewWindow(hwndView)) {
+    m_activeTreeDoc = curDoc;
+    UpdateTreeView(hwndView, false);
   }
 }
 
@@ -4133,31 +4391,53 @@ void MyCFrame::OnEvents(HWND hwndView, UINT nEvent, LPARAM lParam) {
       const CUSTOM_BAR_CLOSE_INFO *pInfo =
           reinterpret_cast<const CUSTOM_BAR_CLOSE_INFO *>(lParam);
       if (pInfo != nullptr && pInfo->nID == m_nBarID) {
+        if (!m_suppressUserCloseRemoval) {
+          if (m_activeTreeDoc != nullptr) {
+            m_docTreeSessions.erase(m_activeTreeDoc);
+          }
+          const HEEDOC curDoc = GetActiveDocHandle(hwndView);
+          if (curDoc != nullptr) {
+            m_docTreeSessions.erase(curDoc);
+          }
+        }
         ResetCustomBarState();
       }
     }
     const bool barOpen =
         (m_hCustomBar != nullptr && IsWindow(m_hCustomBar));
     const bool docClosed = ((nEvent & EVENT_DOC_CLOSE) != 0);
-    const bool docSwitchedOrOpened =
-        ((nEvent & (EVENT_DOC_SEL_CHANGED | EVENT_FILE_OPENED)) != 0);
+    const bool docSwitched = ((nEvent & EVENT_DOC_SEL_CHANGED) != 0);
+    const bool fileOpened = ((nEvent & EVENT_FILE_OPENED) != 0);
     const bool docModified = ((nEvent & (EVENT_CHANGE | EVENT_MODIFIED)) != 0);
-    if (docSwitchedOrOpened) {
-      m_hWndLastView = hwndView;
+
+    if (docClosed || docSwitched) {
+      if (barOpen || !m_docTreeSessions.empty()) {
+        SyncTreeViewToActiveDoc(hwndView, docClosed);
+      }
+    } else if (fileOpened && barOpen) {
+      const HEEDOC curDoc = GetActiveDocHandle(hwndView);
+      if (curDoc != nullptr && curDoc == m_activeTreeDoc) {
+        auto it = m_docTreeSessions.find(curDoc);
+        if (it != m_docTreeSessions.end()) {
+          it->second.arena.reset();
+          it->second.outdated = false;
+        }
+        UpdateTreeView(hwndView, false);
+      }
     }
-    const UiTheme::TreeAutoSyncAction treeAction =
-        UiTheme::DecideTreeEventAction(barOpen, docClosed, docSwitchedOrOpened,
-                                       docModified, m_bUpdating, m_docOutdated);
-    if (treeAction == UiTheme::TreeAutoSyncAction::kScheduleSyncAndMaybeClose) {
-      m_pendingCloseIfNonJson = true;
-      m_docOutdated = true;
-      ScheduleTreeViewSync();
-    } else if (treeAction == UiTheme::TreeAutoSyncAction::kScheduleSync) {
-      m_docOutdated = true;
-      ScheduleTreeViewSync();
-    } else if (treeAction == UiTheme::TreeAutoSyncAction::kMarkOutdated) {
-      m_docOutdated = true;
-      SetSearchStatusText(L"Outdated");
+
+    if (docModified && !m_bUpdating) {
+      const HEEDOC curDoc = GetActiveDocHandle(hwndView);
+      if (curDoc != nullptr) {
+        auto it = m_docTreeSessions.find(curDoc);
+        if (it != m_docTreeSessions.end()) {
+          it->second.outdated = true;
+        }
+        if (barOpen && m_activeTreeDoc == curDoc && !m_docOutdated) {
+          m_docOutdated = true;
+          SetSearchStatusText(L"Outdated");
+        }
+      }
     }
     if (nEvent & EVENT_UI_CHANGED) {
       SyncHostThemeAndDpi(hwndView);
@@ -4208,6 +4488,7 @@ LRESULT CALLBACK MyCFrame::CustomBarProc(HWND hwnd, UINT uMsg, WPARAM wParam,
       return DefWindowProcW(hwnd, uMsg, wParam, lParam);
     case WM_APP_PARSE_DONE: {
       if (pFrame != nullptr && pFrame->m_bgState) {
+        HEEDOC parsedDoc = nullptr;
         bool isEmpty = false;
         bool parseOk = false;
         std::shared_ptr<const JsonTreeArena> arena;
@@ -4222,6 +4503,7 @@ LRESULT CALLBACK MyCFrame::CustomBarProc(HWND hwnd, UINT uMsg, WPARAM wParam,
               pFrame->m_bgState->parseResultGen ==
                   pFrame->m_bgState->parseGen.load(
                       std::memory_order_acquire)) {
+            parsedDoc = pFrame->m_bgState->parseResultDoc;
             isEmpty = pFrame->m_bgState->parseIsEmpty;
             parseOk = pFrame->m_bgState->parseOk;
             arena = std::move(pFrame->m_bgState->parseArena);
@@ -4234,8 +4516,9 @@ LRESULT CALLBACK MyCFrame::CustomBarProc(HWND hwnd, UINT uMsg, WPARAM wParam,
           }
         }
         if (ready) {
-          pFrame->ApplyParseResult(isEmpty, parseOk, std::move(arena), errW,
-                                   isAutoSync, closeIfNonJson, hasSearchQuery);
+          pFrame->ApplyParseResult(parsedDoc, isEmpty, parseOk,
+                                   std::move(arena), errW, isAutoSync,
+                                   closeIfNonJson, hasSearchQuery);
         }
       }
       return 0;
@@ -4299,7 +4582,8 @@ LRESULT CALLBACK MyCFrame::CustomBarProc(HWND hwnd, UINT uMsg, WPARAM wParam,
       }
       if (cmdId == IDC_TXT_SEARCH && HIWORD(wParam) == EN_CHANGE) {
         if (pFrame != nullptr &&
-            pFrame->IsImeComposing(pFrame->m_hSearchBox)) {
+            (pFrame->m_bUpdating ||
+             pFrame->IsImeComposing(pFrame->m_hSearchBox))) {
           KillTimer(hwnd, kSearchDebounceTimerId);
           return 0;
         }

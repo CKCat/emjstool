@@ -472,4 +472,21 @@ TEST(TreeAutoSyncPolicyTest, ComputeTreeChunkCountHandlesBoundaries) {
   EXPECT_EQ(UiTheme::ComputeTreeChunkCount(10000, 1000, 0), 0u);
 }
 
+TEST(TreeAutoSyncPolicyTest, PerDocTreeTransitionCoversAllStates) {
+  EXPECT_EQ(UiTheme::DecidePerDocTreeTransition(true, false, false),
+            UiTheme::PerDocTreeAction::kHideBar);
+  EXPECT_EQ(UiTheme::DecidePerDocTreeTransition(true, false, true),
+            UiTheme::PerDocTreeAction::kHideBar);
+  EXPECT_EQ(UiTheme::DecidePerDocTreeTransition(false, false, false),
+            UiTheme::PerDocTreeAction::kNone);
+  EXPECT_EQ(UiTheme::DecidePerDocTreeTransition(false, true, true),
+            UiTheme::PerDocTreeAction::kOpenAndRestore);
+  EXPECT_EQ(UiTheme::DecidePerDocTreeTransition(false, true, false),
+            UiTheme::PerDocTreeAction::kOpenAndParse);
+  EXPECT_EQ(UiTheme::DecidePerDocTreeTransition(true, true, true),
+            UiTheme::PerDocTreeAction::kRestoreInPlace);
+  EXPECT_EQ(UiTheme::DecidePerDocTreeTransition(true, true, false),
+            UiTheme::PerDocTreeAction::kParseInPlace);
+}
+
 }  // namespace

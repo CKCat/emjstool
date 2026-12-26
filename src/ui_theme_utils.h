@@ -664,4 +664,26 @@ constexpr bool ShouldDeferAutoSync(bool isAutoSync, bool isLargeDoc,
   return isLargeDoc || docChars > maxAutoSyncChars;
 }
 
+enum class PerDocTreeAction {
+  kNone,
+  kHideBar,
+  kOpenAndRestore,
+  kOpenAndParse,
+  kRestoreInPlace,
+  kParseInPlace,
+};
+
+constexpr PerDocTreeAction DecidePerDocTreeTransition(
+    bool barOpen, bool targetDocBound, bool targetHasCachedArena) noexcept {
+  if (!targetDocBound) {
+    return barOpen ? PerDocTreeAction::kHideBar : PerDocTreeAction::kNone;
+  }
+  if (barOpen) {
+    return targetHasCachedArena ? PerDocTreeAction::kRestoreInPlace
+                                : PerDocTreeAction::kParseInPlace;
+  }
+  return targetHasCachedArena ? PerDocTreeAction::kOpenAndRestore
+                              : PerDocTreeAction::kOpenAndParse;
+}
+
 }  // namespace UiTheme

@@ -138,10 +138,21 @@ private:
     HTREEITEM hItem = nullptr;
   };
 
+  struct DocTreeSession {
+    std::shared_ptr<const JsonTreeArena> arena;
+    std::wstring searchQuery;
+    bool outdated = false;
+    uint64_t lastUsedSeq = 0;
+  };
+
   PluginOptions m_options;
   std::shared_ptr<const JsonTreeArena> m_treeArena;
   std::vector<HTREEITEM> m_nodeToTreeItem;
   std::vector<TreeBucketInfo> m_treeBuckets;
+  std::unordered_map<HEEDOC, DocTreeSession> m_docTreeSessions;
+  HEEDOC m_activeTreeDoc = nullptr;
+  uint64_t m_docSessionSeq = 0;
+  bool m_suppressUserCloseRemoval = false;
   bool m_pendingCloseIfNonJson = false;
 
   // Search state (node indices into m_treeArena)
@@ -160,6 +171,7 @@ private:
     // Parse job (higher priority)
     bool hasPendingParse = false;
     uint64_t pendingParseGen = 0;
+    HEEDOC pendingParseDoc = nullptr;
     std::wstring pendingFilePath;
     std::wstring pendingDocTextW;
     bool pendingStripBom = false;
@@ -170,6 +182,7 @@ private:
 
     bool hasParseResult = false;
     uint64_t parseResultGen = 0;
+    HEEDOC parseResultDoc = nullptr;
     bool parseIsEmpty = false;
     bool parseOk = false;
     std::shared_ptr<const JsonTreeArena> parseArena;
@@ -211,11 +224,15 @@ private:
 
   int ScaleDpi(int px) const noexcept { return MulDiv(px, (int)m_nDpi, 96); }
   HWND GetHostHwnd() const noexcept;
+  HEEDOC GetActiveDocHandle(HWND hwndView) const noexcept;
+  void SaveCurrentDocSessionUiState();
+  void PruneClosedDocSessions(HWND hwndView, bool docJustClosed);
+  void EvictOldCachedArenas(HEEDOC keepDoc) noexcept;
   void EnsureBgWorkerStarted();
   void StopBgWorker() noexcept;
   void CancelAsyncParse() noexcept;
   void CancelAsyncSearch() noexcept;
-  void ApplyParseResult(bool isEmpty, bool parseOk,
+  void ApplyParseResult(HEEDOC parsedDoc, bool isEmpty, bool parseOk,
                         std::shared_ptr<const JsonTreeArena> arena,
                         const std::wstring &errW, bool isAutoSync,
                         bool closeIfNonJson, bool hasSearchQuery);
@@ -223,6 +240,10 @@ private:
                           std::vector<uint32_t> &&results, bool navigate);
   void ExpandTreeNodeChildren(HWND hTree, HTREEITEM hItem, uint32_t nodeIdx);
   void ExpandTreeBucket(HWND hTree, HTREEITEM hBucket, uint32_t bucketIdx);
+  bool OpenTreeViewWindow(HWND hwndView);
+  void HideTreeViewForDocSwitch(HWND hwndView);
+  void RestoreTreeFromSession(HWND hwndView, HEEDOC doc);
+  void SyncTreeViewToActiveDoc(HWND hwndView, bool docJustClosed);
   void CloseTreeView(HWND hwndView);
   void UpdateSearchNavButtons() noexcept;
   void ResetCustomBarState() noexcept;
