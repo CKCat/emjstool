@@ -24,11 +24,9 @@ protected:
 
         try {
             auto j = json::parse(processed);
+            (void)j;
             if (!shouldPass) {
-                // 如果期望失败但解析成功了，我们需要确认这是否是因为 JSON5 特性的宽容处理
-                // 如果不是 JSON5 特性，则断言失败
-                // 这里暂时简单处理：如果不应通过却通过了，记录下来
-                // FAIL() << "Parsed invalid JSON: " << msg;
+                FAIL() << "Parsed invalid JSON: " << msg << "\nProcessed: " << processed;
             }
         } catch (const std::exception&) {
             if (shouldPass) FAIL() << "Failed to parse valid JSON: " << msg << "\nProcessed: " << processed;
@@ -55,13 +53,11 @@ TEST_F(JsonRobustnessTest, StandardCompliance_N) {
     // n_structure_unclosed_array.json
     AssertParse("[1, 2", false);
     // n_object_missing_value.json
-    AssertParse("{\"key\": }", false);
-    // n_number_with_leading_char.json
-    AssertParse(".123", false);
+    AssertParse("{\"key\": }", false, "object missing value");
     // n_string_incomplete_escape.json
-    AssertParse("[\"\\u00\"]", false);
+    AssertParse("[\"\\u00\"]", false, "incomplete unicode escape");
     // n_number_invalid_negative.json
-    AssertParse("-01", false);
+    AssertParse("-01", false, "leading zero after minus");
 }
 
 // --- 复杂嵌套与 Unicode ---
@@ -88,6 +84,27 @@ TEST_F(JsonRobustnessTest, JSON5_Features) {
     // 4. Trailing Commas
     AssertParse("[1, 2, 3,]", true, "Array trailing comma");
     AssertParse("{\"a\":1,}", true, "Object trailing comma");
+
+    // 5. Comment between bare key and colon
+    AssertParse("{ key /* comment */ : 1, key2 // line\n : 2 }", true, "Comment between bare key and colon");
+
+    // 6. UTF-8 non-ASCII bare keys
+    AssertParse("{\xE4\xB8\xAD\xE6\x96\x87\xE9\x94\xAE: \"\xE5\x80\xBC\"}", true, "UTF-8 bare key");
+
+    // 7. JSON5 number literals (hex, explicit +, leading/trailing dot)
+    AssertParse("{hex: 0xFF, pos: +42, lead: .123, trail: 5.}", true, "JSON5 numeric forms");
+    std::string hexOut = ConvertJson5ToJson("{hex: 0xFF}");
+    EXPECT_EQ(json::parse(hexOut)["hex"].get<int>(), 255);
+    std::string numOut = ConvertJson5ToJson("{pos: +42, lead: .5, trail: 5.}");
+    auto numJ = json::parse(numOut);
+    EXPECT_EQ(numJ["pos"].get<int>(), 42);
+    EXPECT_DOUBLE_EQ(numJ["lead"].get<double>(), 0.5);
+    EXPECT_DOUBLE_EQ(numJ["trail"].get<double>(), 5.0);
+
+    // 8. Multiline string continuation
+    AssertParse("{'s': 'hello \\\nworld', \"t\": \"a\\\r\nb\"}", true, "Multiline string continuation");
+    auto mlJ = json::parse(ConvertJson5ToJson("{'s': 'hello \\\nworld'}"));
+    EXPECT_EQ(mlJ["s"].get<std::string>(), "hello world");
 }
 
 // --- 极端深度测试 (nst/JSONTestSuite i_ 类别) ---

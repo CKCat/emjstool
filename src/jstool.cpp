@@ -1,6 +1,7 @@
 #include "jstool.h"
 #include "json_utils.h"
 #include "mimetools.h"
+#include "string_utils.h"
 #include <Windows.h>
 #include <algorithm>
 #include <cctype>
@@ -55,28 +56,6 @@ std::string EscapeJsonPointer(const std::string &key) {
 // --------------------------------------------------------------------------------
 // 辅助工具函数
 // --------------------------------------------------------------------------------
-
-std::string utf16_to_utf8(const std::wstring &utf16Str) {
-  if (utf16Str.empty())
-    return std::string();
-  int size_needed = WideCharToMultiByte(
-      CP_UTF8, 0, &utf16Str[0], (int)utf16Str.size(), NULL, 0, NULL, NULL);
-  std::string strTo(size_needed, 0);
-  WideCharToMultiByte(CP_UTF8, 0, &utf16Str[0], (int)utf16Str.size(), &strTo[0],
-                      size_needed, NULL, NULL);
-  return strTo;
-}
-
-std::wstring utf8_to_utf16(const std::string &utf8Str) {
-  if (utf8Str.empty())
-    return std::wstring();
-  int size_needed = MultiByteToWideChar(CP_UTF8, 0, &utf8Str[0],
-                                        (int)utf8Str.size(), NULL, 0);
-  std::wstring wstrTo(size_needed, 0);
-  MultiByteToWideChar(CP_UTF8, 0, &utf8Str[0], (int)utf8Str.size(), &wstrTo[0],
-                      size_needed);
-  return wstrTo;
-}
 
 void CleanStringW(wchar_t *sz) {
   if (!sz)

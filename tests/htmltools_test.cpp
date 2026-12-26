@@ -37,6 +37,10 @@ TEST(HTMLTest, EncodeEdgeCases) {
     // Malformed UTF-8: Incomplete 3-byte sequence
     std::string malformed = "\xE4\xBD"; 
     EXPECT_EQ(html_encode(malformed), malformed);
+
+    // Malformed UTF-8 followed by valid ASCII must NOT drop the ASCII char
+    std::string malformedWithAscii = "\xE4\xBD" "A";
+    EXPECT_EQ(html_encode(malformedWithAscii), malformedWithAscii);
     
     // Malformed UTF-8: Unexpected continuation byte
     std::string lone_cont = "\x80";
@@ -59,6 +63,20 @@ TEST(HTMLTest, DecodeEdgeCases) {
     EXPECT_EQ(html_decode("&#x;"), "&#x;");
     EXPECT_EQ(html_decode("&#abc;"), "&#abc;");
     EXPECT_EQ(html_decode("&#xxyz;"), "&#xxyz;");
+    EXPECT_EQ(html_decode("&#65abc;"), "&#65abc;");
+    EXPECT_EQ(html_decode("&#x41zz;"), "&#x41zz;");
+    EXPECT_EQ(html_decode("&#-1;"), "&#-1;");
+    EXPECT_EQ(html_decode("&# 65;"), "&# 65;");
+
+    // Surrogate code points must be rejected
+    EXPECT_EQ(html_decode("&#xD800;"), "&#xD800;");
+    EXPECT_EQ(html_decode("&#xDFFF;"), "&#xDFFF;");
+
+    // Common named entities
+    EXPECT_EQ(html_decode("&nbsp;"), "\xC2\xA0");
+    EXPECT_EQ(html_decode("&copy;"), "\xC2\xA9");
+    EXPECT_EQ(html_decode("&mdash;"), "\xE2\x80\x94");
+    EXPECT_EQ(html_decode("&hellip;"), "\xE2\x80\xA6");
 
     // Out of range Unicode (U+110000)
     EXPECT_EQ(html_decode("&#1114112;"), "&#1114112;");

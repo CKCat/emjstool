@@ -1,4 +1,5 @@
 #include "mimetools.h"
+#include "tinf.h"
 #include <gtest/gtest.h>
 #include <string>
 #include <vector>
@@ -42,15 +43,22 @@ TEST(RFC4648Test, Base64BinaryData) {
 // --- RFC 4648: Base16 (Hex) Tests ---
 
 TEST(RFC4648Test, HexStandardVectors) {
-  // Our implementation adds spaces for readability in EmEditor
-  EXPECT_EQ(hex_encode("f"), "66 ");
-  EXPECT_EQ(hex_encode("fo"), "66 6F ");
-  EXPECT_EQ(hex_encode("foobar"), "66 6F 6F 62 61 72 ");
+  // No trailing space in hex_encode output
+  EXPECT_EQ(hex_encode("f"), "66");
+  EXPECT_EQ(hex_encode("fo"), "66 6F");
+  EXPECT_EQ(hex_encode("foobar"), "66 6F 6F 62 61 72");
 
   EXPECT_EQ(hex_decode("66"), "f");
   EXPECT_EQ(hex_decode("66 6f"), "fo");
   EXPECT_EQ(hex_decode("666F6F626172"),
             "foobar"); // Should handle no spaces too
+  EXPECT_EQ(hex_decode("66 ZZ 1G 6F"), "fo");
+}
+
+TEST(RFC4648Test, Base64StopsAtPaddingAndSupportsUrlSafe) {
+  EXPECT_EQ(base64_decode("Zg==Zg=="), "f");
+  // "??" encoded with URL-safe '-' and '_'
+  EXPECT_EQ(base64_decode("-_8="), std::string("\xFB\xFF", 2));
 }
 
 // --- RFC 3986: URI Encoding Tests ---
@@ -192,6 +200,10 @@ TEST(URLEdgeTest, EmojiAndMalformed) {
   EXPECT_EQ(url_decode("abc%"), "abc%");
   // Robustness: non-hex sequence
   EXPECT_EQ(url_decode("abc%ZZ"), "abc%ZZ");
+  // Must reject partial hex / leading space, and never swallow '+' as hex sign
+  EXPECT_EQ(url_decode("%1G"), "%1G");
+  EXPECT_EQ(url_decode("% 1"), "% 1");
+  EXPECT_EQ(url_decode("%+1"), "% 1");
 }
 
 TEST(QPEdgeTest, MultibyteAndSoftBreaks) {
@@ -204,12 +216,79 @@ TEST(QPEdgeTest, MultibyteAndSoftBreaks) {
   std::string encoded = qp_encode(longInput);
   EXPECT_TRUE(encoded.find("=\r\n") != std::string::npos);
   EXPECT_EQ(qp_decode(encoded), longInput);
+
+  // RFC 2045 Rule #3: trailing spaces/tabs encoded
+  EXPECT_EQ(qp_encode("a "), "a=20");
+  EXPECT_EQ(qp_encode("a\t\r\nb"), "a=09\r\nb");
+  EXPECT_EQ(qp_decode("a=\nb"), "ab");
+  EXPECT_EQ(qp_decode("=1G"), "=1G");
 }
 
 TEST(SAMLEdgeTest, RobustnessOnInvalidInput) {
   // Ensure the decoder doesn't crash on garbage input
   std::string garbage = "!!!ThisIsNotValidBase64OrDeflate!!!";
   EXPECT_NO_THROW({ saml_decode(garbage); });
+}
+
+TEST(SAMLEdgeTest, HighCompressionRatioExpandsSafely) {
+  // 79 bytes raw deflate -> 65,536 bytes of 'A' (>800x expansion ratio)
+  std::string input = "7cGBAAAAAIAgtv2lFqkKAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                      "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAag%3D%3D";
+  std::string decoded = saml_decode(input);
+  EXPECT_EQ(decoded.size(), 65536u);
+  EXPECT_EQ(decoded, std::string(65536, 'A'));
+}
+
+TEST(SAMLEdgeTest, TinfRejectsTruncatedAndMalformedStreams) {
+  tinf_init();
+  unsigned char out[64] = {0};
+
+  // Truncated streams (empty, 1 byte, truncated stored block)
+  const unsigned char trunc1[] = {0x01};
+  unsigned int outLen = sizeof(out);
+  EXPECT_EQ(tinf_uncompress(out, &outLen, trunc1, sizeof(trunc1)),
+            TINF_DATA_ERROR);
+
+  const unsigned char truncStored[] = {0x01, 0x05, 0x00};
+  outLen = sizeof(out);
+  EXPECT_EQ(tinf_uncompress(out, &outLen, truncStored, sizeof(truncStored)),
+            TINF_DATA_ERROR);
+
+  // Stored block declaring 5 bytes with only 2 bytes present
+  const unsigned char shortStored[] = {0x01, 0x05, 0x00, 0xFA, 0xFF, 'a', 'b'};
+  outLen = sizeof(out);
+  EXPECT_EQ(tinf_uncompress(out, &outLen, shortStored, sizeof(shortStored)),
+            TINF_DATA_ERROR);
+
+  // All-zero and all-FF malformed inputs must return error without OOB
+  const unsigned char zeros[16] = {0};
+  outLen = sizeof(out);
+  EXPECT_NE(tinf_uncompress(out, &outLen, zeros, sizeof(zeros)), TINF_OK);
+
+  const unsigned char ones[16] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                                  0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                                  0xFF, 0xFF, 0xFF, 0xFF};
+  outLen = sizeof(out);
+  EXPECT_EQ(tinf_uncompress(out, &outLen, ones, sizeof(ones)), TINF_DATA_ERROR);
+
+  // High-ratio stream into undersized buffer must return TINF_BUF_ERROR
+  const unsigned char highRatio[] = {
+      0xED, 0xC1, 0x81, 0x00, 0x00, 0x00, 0x00, 0x80, 0x20, 0xB6, 0xFD, 0xA5,
+      0x16, 0xA9, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x6A};
+  outLen = sizeof(out);
+  EXPECT_EQ(tinf_uncompress(out, &outLen, highRatio, sizeof(highRatio)),
+            TINF_BUF_ERROR);
+
+  // Reserved block type (btype = 3)
+  const unsigned char badType[] = {0x07};
+  outLen = sizeof(out);
+  EXPECT_EQ(tinf_uncompress(out, &outLen, badType, sizeof(badType)),
+            TINF_DATA_ERROR);
 }
 
 int main(int argc, char **argv) {

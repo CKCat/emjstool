@@ -30,10 +30,14 @@ jobs:
       - name: Build
         run: cmake --build ${{github.workspace}}/build --config Release
 
+      - name: Run Tests
+        run: ctest --test-dir ${{github.workspace}}/build -C Release --output-on-failure
+
       - name: Archive artifacts
         shell: pwsh
         run: |
-          $dllPath = Get-ChildItem -Path "${{github.workspace}}" -Filter "jstool.dll" -Recurse | Select-Object -First 1 -ExpandProperty FullName
+          $dllPath = Get-ChildItem -Path "${{github.workspace}}/build" -Filter "jstool.dll" -Recurse | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $dllPath) { throw "jstool.dll not found under build directory" }
           $zipName = "emjstool-${{ matrix.arch }}.zip"
           Compress-Archive -Path $dllPath -DestinationPath $zipName
           Write-Output "ZIP_NAME=$zipName" | Out-File -FilePath $env:GITHUB_ENV -Append

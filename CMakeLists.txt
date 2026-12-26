@@ -2,6 +2,10 @@ cmake_minimum_required(VERSION 3.15)
 cmake_policy(SET CMP0135 NEW)
 project(jstool LANGUAGES C CXX RC)
 
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
 # Compiler specific options for MSVC
 if(MSVC)
     # Enable /utf8 for MSVC to prevent warning C4819 (data loss on code page 936)
@@ -17,11 +21,16 @@ add_library(jstool SHARED
     src/mimetools.h
     src/json_utils.cpp
     src/json_utils.h
+    src/jsonl_utils.cpp
+    src/jsonl_utils.h
+    src/json_locator.cpp
+    src/json_locator.h
     src/hash_utils.cpp
     src/hash_utils.h
     src/time_utils.cpp
     src/time_utils.h
     src/tinflate.c
+    src/string_utils.h
     src/include/etlframe.h
     src/nlohmann/json.hpp
     src/include/plugin.h
@@ -36,7 +45,7 @@ target_include_directories(jstool PRIVATE src src/include src/res src/nlohmann)
 include(FetchContent)
 FetchContent_Declare(
   googletest
-  URL https://github.com/google/googletest/archive/refs/heads/main.zip
+  URL https://github.com/google/googletest/archive/refs/tags/v1.15.2.zip
 )
 # For Windows: prevent gtest from overriding the compiler/linker settings
 set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
@@ -81,6 +90,16 @@ target_link_libraries(timetools_test GTest::gtest_main)
 add_test(NAME MimeToolsTest COMMAND mimetools_test)
 add_test(NAME HTMLToolsTest COMMAND htmltools_test)
 add_test(NAME JSONRobustnessTest COMMAND json_robustness_test)
+
+add_executable(jsonl_robustness_test tests/jsonl_robustness_test.cpp src/jsonl_utils.cpp src/json_utils.cpp)
+target_include_directories(jsonl_robustness_test PRIVATE src src/nlohmann src/res)
+target_link_libraries(jsonl_robustness_test GTest::gtest_main)
+add_test(NAME JSONLRobustnessTest COMMAND jsonl_robustness_test)
+
+add_executable(json_locator_test tests/json_locator_test.cpp src/json_locator.cpp)
+target_include_directories(json_locator_test PRIVATE src)
+target_link_libraries(json_locator_test GTest::gtest_main)
+add_test(NAME JSONLocatorTest COMMAND json_locator_test)
 add_test(NAME HashToolsTest COMMAND hashtools_test)
 add_test(NAME TimeToolsTest COMMAND timetools_test)
 
@@ -113,6 +132,7 @@ target_link_libraries(jstool PRIVATE
     uxtheme
     comctl32
     bcrypt
+    imm32
 )
 
 # Compiler specific options for MSVC
@@ -122,3 +142,10 @@ if(MSVC)
         MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 endif()
 
+set(EMEDITOR_PLUGIN_DIR "" CACHE PATH "Optional EmEditor PlugIns directory for post-build copy")
+if(EMEDITOR_PLUGIN_DIR)
+    add_custom_command(TARGET jstool POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${EMEDITOR_PLUGIN_DIR}"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:jstool>" "${EMEDITOR_PLUGIN_DIR}/$<TARGET_FILE_NAME:jstool>"
+    )
+endif()

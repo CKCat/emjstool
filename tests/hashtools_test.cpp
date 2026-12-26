@@ -36,3 +36,14 @@ TEST(HashTest, UTF8_Hashing) {
     // md5sum: 7eca689f0d3389d9dea66ae112e5cfd7
     EXPECT_EQ(md5("\xE4\xBD\xA0\xE5\xA5\xBD"), "7eca689f0d3389d9dea66ae112e5cfd7");
 }
+
+TEST(HashTest, RepeatedAndLargeInput) {
+    // Repeated invocations across cached algorithm handles must be consistent
+    for (int i = 0; i < 10; ++i) {
+        EXPECT_EQ(sha256("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        EXPECT_EQ(md5("abc"), "900150983cd24fb0d6963f7d28e17f72");
+    }
+    // 1,000,000 'a' characters (NIST SHA-256 test vector)
+    std::string millionA(1000000, 'a');
+    EXPECT_EQ(sha256(millionA), "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+}
