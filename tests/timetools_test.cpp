@@ -91,3 +91,46 @@ TEST(TimeTest, MicroNanoNegativeAndISO8601) {
     EXPECT_TRUE(good.ok);
     EXPECT_EQ(good.value, "1714132800");
 }
+
+TEST(TimeTest, Pre1970Iso8601AndLocalEpochBoundary) {
+    TimeOptions utcIso{true, TimeDateFormat::kIso8601, TimestampOutputUnit::kAuto};
+    ConvertResult r1 = TimestampToDateEx("-86400", utcIso);
+    ASSERT_TRUE(r1.ok);
+    EXPECT_EQ(r1.value, "1969-12-31T00:00:00Z");
+
+    ConvertResult rt1 = DateToTimestampEx(r1.value, utcIso);
+    ASSERT_TRUE(rt1.ok) << rt1.error;
+    EXPECT_EQ(rt1.value, "-86400");
+
+    // 1969-12-31 12:00:00 +08:00 == 1969-12-31 04:00:00 UTC == -72000
+    ConvertResult rOffset = DateToTimestampEx("1969-12-31T12:00:00+08:00", utcIso);
+    ASSERT_TRUE(rOffset.ok) << rOffset.error;
+    EXPECT_EQ(rOffset.value, "-72000");
+
+    // Local 1970-01-01 00:00:00 must succeed even in UTC+N timezones (e.g. UTC+8)
+    TimeOptions localStd{false, TimeDateFormat::kStandard, TimestampOutputUnit::kSeconds};
+    ConvertResult localEpoch = DateToTimestampEx("1970-01-01 00:00:00", localStd);
+    ASSERT_TRUE(localEpoch.ok) << localEpoch.error;
+    ConvertResult localBack = TimestampToDateEx(localEpoch.value, localStd);
+    ASSERT_TRUE(localBack.ok) << localBack.error;
+    EXPECT_EQ(localBack.value, "1970-01-01 00:00:00");
+}
+
+TEST(TimeTest, RejectsInvalidCalendarDatesAndConsistentSeconds) {
+    EXPECT_EQ(DateToTimestamp("2024-02-31 00:00:00"), "Invalid Date");
+    EXPECT_EQ(DateToTimestamp("2023-02-29 00:00:00"), "Invalid Date");
+    EXPECT_EQ(DateToTimestamp("2024-04-31 00:00:00"), "Invalid Date");
+    EXPECT_EQ(DateToTimestamp("2024-06-31 00:00:00"), "Invalid Date");
+    EXPECT_EQ(DateToTimestamp("2024-02-29 12:00:60"), "Invalid Date");
+    EXPECT_EQ(DateToTimestamp("1900-02-29 00:00:00"), "Invalid Date");
+
+    // Valid leap day (2024 and 2000)
+    TimeOptions utcOpt{true, TimeDateFormat::kStandard, TimestampOutputUnit::kSeconds};
+    ConvertResult leap2024 = DateToTimestampEx("2024-02-29 00:00:00", utcOpt);
+    ASSERT_TRUE(leap2024.ok);
+    EXPECT_EQ(TimestampToDateEx(leap2024.value, utcOpt).value, "2024-02-29 00:00:00");
+
+    ConvertResult leap2000 = DateToTimestampEx("2000-02-29 00:00:00", utcOpt);
+    ASSERT_TRUE(leap2000.ok);
+    EXPECT_EQ(TimestampToDateEx(leap2000.value, utcOpt).value, "2000-02-29 00:00:00");
+}

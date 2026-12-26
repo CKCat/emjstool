@@ -56,6 +56,101 @@ bool ParseDigits(const std::string &s, size_t &pos, size_t count, int &out) {
 constexpr long long kUnixEpochFileTimeTicks = 116444736000000000LL;
 constexpr long long kTicksPerSecond = 10000000LL;
 
+bool IsLeapYear(int year) noexcept {
+  return (year % 4 == 0) && (year % 100 != 0 || year % 400 == 0);
+}
+
+int DaysInMonth(int year, int month) noexcept {
+  switch (month) {
+  case 1:
+  case 3:
+  case 5:
+  case 7:
+  case 8:
+  case 10:
+  case 12:
+    return 31;
+  case 4:
+  case 6:
+  case 9:
+  case 11:
+    return 30;
+  case 2:
+    return IsLeapYear(year) ? 29 : 28;
+  default:
+    return 0;
+  }
+}
+
+bool IsValidCalendarDate(int year, int month, int day) noexcept {
+  if (month < 1 || month > 12)
+    return false;
+  const int maxDay = DaysInMonth(year, month);
+  return day >= 1 && day <= maxDay;
+}
+
+bool NaiveTmToUnixSec(struct tm &lt, bool useUtc, long long &outSec) {
+  if (useUtc) {
+    if (lt.tm_year >= 70) {
+      struct tm tmp = lt;
+      tmp.tm_isdst = 0;
+      time_t t = _mkgmtime(&tmp);
+      if (t != -1) {
+        outSec = static_cast<long long>(t);
+        return true;
+      }
+      // Fall through to FILETIME conversion if CRT rejects boundary date.
+    }
+    if (lt.tm_year < 1601 - 1900)
+      return false;
+    SYSTEMTIME stUtc{};
+    stUtc.wYear = static_cast<WORD>(lt.tm_year + 1900);
+    stUtc.wMonth = static_cast<WORD>(lt.tm_mon + 1);
+    stUtc.wDay = static_cast<WORD>(lt.tm_mday);
+    stUtc.wHour = static_cast<WORD>(lt.tm_hour);
+    stUtc.wMinute = static_cast<WORD>(lt.tm_min);
+    stUtc.wSecond = static_cast<WORD>(lt.tm_sec);
+    FILETIME ft{};
+    if (!SystemTimeToFileTime(&stUtc, &ft))
+      return false;
+    const long long ticks = static_cast<long long>(
+        (static_cast<unsigned long long>(ft.dwHighDateTime) << 32) |
+        static_cast<unsigned long long>(ft.dwLowDateTime));
+    outSec = (ticks - kUnixEpochFileTimeTicks) / kTicksPerSecond;
+    return true;
+  }
+
+  if (lt.tm_year >= 70) {
+    struct tm tmp = lt;
+    tmp.tm_isdst = -1; // Respect DST rules automatically
+    time_t t = std::mktime(&tmp);
+    if (t != -1) {
+      outSec = static_cast<long long>(t);
+      return true;
+    }
+    // Fall through for UTC+N local times on 1970-01-01 whose UTC epoch is negative.
+  }
+  if (lt.tm_year < 1601 - 1900)
+    return false;
+  SYSTEMTIME stLocal{}, stUtc{};
+  stLocal.wYear = static_cast<WORD>(lt.tm_year + 1900);
+  stLocal.wMonth = static_cast<WORD>(lt.tm_mon + 1);
+  stLocal.wDay = static_cast<WORD>(lt.tm_mday);
+  stLocal.wHour = static_cast<WORD>(lt.tm_hour);
+  stLocal.wMinute = static_cast<WORD>(lt.tm_min);
+  stLocal.wSecond = static_cast<WORD>(lt.tm_sec);
+  if (!TzSpecificLocalTimeToSystemTime(nullptr, &stLocal, &stUtc))
+    return false;
+  FILETIME ft{};
+  if (!SystemTimeToFileTime(&stUtc, &ft))
+    return false;
+  const long long ticks = static_cast<long long>(
+      (static_cast<unsigned long long>(ft.dwHighDateTime) << 32) |
+      static_cast<unsigned long long>(ft.dwLowDateTime));
+  outSec = (ticks - kUnixEpochFileTimeTicks) / kTicksPerSecond;
+  return true;
+}
+
 bool UnixSecToTm(long long secLL, bool useUtc, struct tm &outTm,
                  int &outTzOffsetMinutes) {
   outTzOffsetMinutes = 0;
@@ -66,16 +161,11 @@ bool UnixSecToTm(long long secLL, bool useUtc, struct tm &outTm,
     }
     if (localtime_s(&outTm, &sec) != 0)
       return false;
-    struct tm utcTm {};
-    if (gmtime_s(&utcTm, &sec) == 0) {
-      utcTm.tm_isdst = 0;
-      struct tm localCopy = outTm;
-      localCopy.tm_isdst = 0;
-      time_t u = _mkgmtime(&utcTm);
-      time_t l = _mkgmtime(&localCopy);
-      if (u != -1 && l != -1) {
-        outTzOffsetMinutes = static_cast<int>((l - u) / 60);
-      }
+    struct tm localCopy = outTm;
+    localCopy.tm_isdst = 0;
+    long long localAsUtc = 0;
+    if (NaiveTmToUnixSec(localCopy, /*useUtc=*/true, localAsUtc)) {
+      outTzOffsetMinutes = static_cast<int>((localAsUtc - secLL) / 60);
     }
     return true;
   }
@@ -113,64 +203,6 @@ bool UnixSecToTm(long long secLL, bool useUtc, struct tm &outTm,
   outTm.tm_min = stTarget.wMinute;
   outTm.tm_sec = stTarget.wSecond;
   outTm.tm_isdst = useUtc ? 0 : -1;
-  return true;
-}
-
-bool NaiveTmToUnixSec(struct tm &lt, bool useUtc, long long &outSec) {
-  if (useUtc) {
-    if (lt.tm_year >= 70) {
-      lt.tm_isdst = 0;
-      time_t t = _mkgmtime(&lt);
-      if (t == -1)
-        return false;
-      outSec = static_cast<long long>(t);
-      return true;
-    }
-    if (lt.tm_year < 1601 - 1900)
-      return false;
-    SYSTEMTIME stUtc{};
-    stUtc.wYear = static_cast<WORD>(lt.tm_year + 1900);
-    stUtc.wMonth = static_cast<WORD>(lt.tm_mon + 1);
-    stUtc.wDay = static_cast<WORD>(lt.tm_mday);
-    stUtc.wHour = static_cast<WORD>(lt.tm_hour);
-    stUtc.wMinute = static_cast<WORD>(lt.tm_min);
-    stUtc.wSecond = static_cast<WORD>(lt.tm_sec);
-    FILETIME ft{};
-    if (!SystemTimeToFileTime(&stUtc, &ft))
-      return false;
-    const long long ticks = static_cast<long long>(
-        (static_cast<unsigned long long>(ft.dwHighDateTime) << 32) |
-        static_cast<unsigned long long>(ft.dwLowDateTime));
-    outSec = (ticks - kUnixEpochFileTimeTicks) / kTicksPerSecond;
-    return true;
-  }
-
-  if (lt.tm_year >= 70) {
-    lt.tm_isdst = -1; // Respect DST rules automatically
-    time_t t = std::mktime(&lt);
-    if (t == -1)
-      return false;
-    outSec = static_cast<long long>(t);
-    return true;
-  }
-  if (lt.tm_year < 1601 - 1900)
-    return false;
-  SYSTEMTIME stLocal{}, stUtc{};
-  stLocal.wYear = static_cast<WORD>(lt.tm_year + 1900);
-  stLocal.wMonth = static_cast<WORD>(lt.tm_mon + 1);
-  stLocal.wDay = static_cast<WORD>(lt.tm_mday);
-  stLocal.wHour = static_cast<WORD>(lt.tm_hour);
-  stLocal.wMinute = static_cast<WORD>(lt.tm_min);
-  stLocal.wSecond = static_cast<WORD>(lt.tm_sec);
-  if (!TzSpecificLocalTimeToSystemTime(nullptr, &stLocal, &stUtc))
-    return false;
-  FILETIME ft{};
-  if (!SystemTimeToFileTime(&stUtc, &ft))
-    return false;
-  const long long ticks = static_cast<long long>(
-      (static_cast<unsigned long long>(ft.dwHighDateTime) << 32) |
-      static_cast<unsigned long long>(ft.dwLowDateTime));
-  outSec = (ticks - kUnixEpochFileTimeTicks) / kTicksPerSecond;
   return true;
 }
 
@@ -266,7 +298,7 @@ ConvertResult DateToTimestampImpl(const std::string &raw,
       !ParseDigits(s, pos, 2, day)) {
     return {false, "", "Parse Error"};
   }
-  if (month < 1 || month > 12 || day < 1 || day > 31)
+  if (!IsValidCalendarDate(year, month, day))
     return {false, "", "Invalid Date"};
 
   bool hasFraction = false;
@@ -288,7 +320,7 @@ ConvertResult DateToTimestampImpl(const std::string &raw,
         return {false, "", "Parse Error"};
     }
     if (hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 ||
-        second > 60) {
+        second > 59) {
       return {false, "", "Invalid Date"};
     }
 
@@ -344,11 +376,10 @@ ConvertResult DateToTimestampImpl(const std::string &raw,
 
   long long epochSec = 0;
   if (hasTz) {
-    lt.tm_isdst = 0;
-    time_t t = _mkgmtime(&lt);
-    if (t == -1)
+    long long utcSec = 0;
+    if (!NaiveTmToUnixSec(lt, /*useUtc=*/true, utcSec))
       return {false, "", "Invalid Date"};
-    epochSec = static_cast<long long>(t) - tzOffsetSec;
+    epochSec = utcSec - tzOffsetSec;
   } else {
     if (!NaiveTmToUnixSec(lt, opts.useUtc, epochSec))
       return {false, "", "Invalid Date"};

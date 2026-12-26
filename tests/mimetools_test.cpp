@@ -53,6 +53,8 @@ TEST(RFC4648Test, HexStandardVectors) {
   EXPECT_EQ(hex_decode("666F6F626172"),
             "foobar"); // Should handle no spaces too
   EXPECT_EQ(hex_decode("66 ZZ 1G 6F"), "fo");
+  EXPECT_EQ(hex_decode("66 Z 6F"), "fo");
+  EXPECT_EQ(hex_decode("{0x48, 0x69, 0x21}"), "Hi!");
 }
 
 TEST(RFC4648Test, Base64StopsAtPaddingAndSupportsUrlSafe) {
@@ -169,6 +171,11 @@ TEST(SAMLTest, StandardAuthnRequest) {
       "samlp:AuthnRequest>";
 
   EXPECT_EQ(saml_decode(input), expected);
+
+  // Raw (non-URL-encoded) Base64 SAML payload containing literal '+' must not break
+  std::string rawB64Input = url_decode(input);
+  ASSERT_NE(rawB64Input.find('+'), std::string::npos);
+  EXPECT_EQ(saml_decode(rawB64Input), expected);
 }
 
 // --- Additional Edge Case Tests (Multi-byte, Emoji, Stability) ---

@@ -94,6 +94,31 @@ TEST(OptionsConfigTest, Base64StrictDecodeRejectsInvalidCharacters) {
   const auto good = MimeTools::base64_decode_ex("ZW1q\r\nc3Rvb2w=", opt);
   EXPECT_TRUE(good.ok);
   EXPECT_EQ(good.value, "emjstool");
+
+  // RFC 4648 length & padding checks
+  const char *const invalidInputs[] = {"A", "AAAAA", "=", "==", "Zg=", "Z===", "Zm9v="};
+  for (const char *s : invalidInputs) {
+    EXPECT_FALSE(MimeTools::base64_decode_ex(s, opt).ok)
+        << "Expected strict Base64 reject for: " << s;
+  }
+}
+
+TEST(OptionsConfigTest, Base64CustomAlphabetWithEqualsWhenNoPadding) {
+  Base64Options custom;
+  custom.preset = Base64Preset::kCustom;
+  custom.alphabet = kBase64StdAlphabet;
+  custom.alphabet[63] = '='; // Replace '/' with '=' (valid when emitPadding=false)
+  custom.emitPadding = false;
+  custom.strictDecode = true;
+
+  ASSERT_TRUE(ValidateBase64Config(custom.alphabet, custom.emitPadding, custom.padChar).ok);
+  const std::string payload = std::string("\xFF\xFE\xFD\xFC\xFB\xFA", 6);
+  const std::string encoded = MimeTools::base64_encode_ex(payload, custom);
+  ASSERT_NE(encoded.find('='), std::string::npos);
+
+  const auto dec = MimeTools::base64_decode_ex(encoded, custom);
+  EXPECT_TRUE(dec.ok) << dec.error;
+  EXPECT_EQ(dec.value, payload);
 }
 
 TEST(OptionsConfigTest, SamlDecodeRemainsIsolatedFromCustomBase64) {

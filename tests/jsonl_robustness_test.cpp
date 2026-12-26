@@ -58,3 +58,17 @@ TEST(JsonLinesTest, HandlesUtf8BomAndJson5Lines) {
   EXPECT_TRUE(ProcessJsonLines(input, JsonLineMode::kMinify, result));
   EXPECT_EQ(result, "{\"b\":1,\"a\":2}\n{\"c\":3}");
 }
+
+TEST(JsonLinesTest, SkipsCommentOnlyLinesWhenJson5Allowed) {
+  std::string input = "// header comment\n{\"a\": 1}\n/* block comment */\n{\"b\": 2}\n";
+  nlohmann::ordered_json outJson;
+  EXPECT_FALSE(TryParseJsonLines(input, outJson, false));
+  EXPECT_TRUE(TryParseJsonLines(input, outJson, true));
+  ASSERT_EQ(outJson.size(), 2u);
+  EXPECT_EQ(outJson[0]["a"], 1);
+  EXPECT_EQ(outJson[1]["b"], 2);
+
+  std::string result;
+  EXPECT_TRUE(ProcessJsonLines(input, JsonLineMode::kMinify, result, true, false));
+  EXPECT_EQ(result, "// header comment\n{\"a\":1}\n/* block comment */\n{\"b\":2}\n");
+}

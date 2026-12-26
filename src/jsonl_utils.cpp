@@ -1,10 +1,11 @@
 #include "jsonl_utils.h"
 #include "json_utils.h"
 #include <cctype>
+#include <string_view>
 
 namespace {
 
-size_t SkipBom(const std::string &input) noexcept {
+size_t SkipBom(std::string_view input) noexcept {
   if (input.size() >= 3 && static_cast<unsigned char>(input[0]) == 0xEF &&
       static_cast<unsigned char>(input[1]) == 0xBB &&
       static_cast<unsigned char>(input[2]) == 0xBF) {
@@ -13,10 +14,29 @@ size_t SkipBom(const std::string &input) noexcept {
   return 0;
 }
 
-bool IsBlankRange(const char *first, const char *last) noexcept {
-  for (const char *p = first; p != last; ++p) {
-    if (!std::isspace(static_cast<unsigned char>(*p)))
-      return false;
+bool IsBlankOrCommentOnly(std::string_view line, bool allowJson5) noexcept {
+  size_t i = 0;
+  const size_t n = line.size();
+  while (i < n) {
+    const unsigned char c = static_cast<unsigned char>(line[i]);
+    if (std::isspace(c)) {
+      ++i;
+      continue;
+    }
+    if (allowJson5 && c == '/' && i + 1 < n) {
+      if (line[i + 1] == '/') {
+        return true; // Rest of line is a line comment
+      }
+      if (line[i + 1] == '*') {
+        size_t close = line.find("*/", i + 2);
+        if (close == std::string_view::npos) {
+          return true; // Unclosed block comment occupies rest of line
+        }
+        i = close + 2;
+        continue;
+      }
+    }
+    return false;
   }
   return true;
 }
@@ -42,14 +62,14 @@ bool TryParseJsonLines(const std::string &input,
 
     const char *first = input.data() + start;
     const char *last = first + textLen;
+    const std::string_view lineView(first, textLen);
 
-    if (!IsBlankRange(first, last)) {
+    if (!IsBlankOrCommentOnly(lineView, allowJson5)) {
       nlohmann::ordered_json parsed =
           nlohmann::ordered_json::parse(first, last, nullptr, false,
                                         allowJson5);
       if (parsed.is_discarded() && allowJson5) {
-        std::string line(first, last);
-        std::string fixed = ConvertJson5ToJson(line);
+        std::string fixed = ConvertJson5ToJson(lineView);
         parsed = nlohmann::ordered_json::parse(fixed, nullptr, false, true);
       }
       if (parsed.is_discarded()) {
@@ -92,8 +112,9 @@ bool ProcessJsonLines(const std::string &input, JsonLineMode mode,
 
     const char *first = input.data() + start;
     const char *last = first + textLen;
+    const std::string_view lineView(first, textLen);
 
-    if (IsBlankRange(first, last)) {
+    if (IsBlankOrCommentOnly(lineView, allowJson5)) {
       result.append(input, start, len);
       if (end != std::string::npos)
         result.push_back('\n');
@@ -103,7 +124,7 @@ bool ProcessJsonLines(const std::string &input, JsonLineMode mode,
         nlohmann::json parsed =
             nlohmann::json::parse(first, last, nullptr, false, allowJson5);
         if (parsed.is_discarded() && allowJson5) {
-          std::string fixed = ConvertJson5ToJson(std::string(first, last));
+          std::string fixed = ConvertJson5ToJson(lineView);
           parsed = nlohmann::json::parse(fixed, nullptr, false, true);
         }
         if (parsed.is_discarded())
@@ -113,7 +134,7 @@ bool ProcessJsonLines(const std::string &input, JsonLineMode mode,
         nlohmann::ordered_json parsed = nlohmann::ordered_json::parse(
             first, last, nullptr, false, allowJson5);
         if (parsed.is_discarded() && allowJson5) {
-          std::string fixed = ConvertJson5ToJson(std::string(first, last));
+          std::string fixed = ConvertJson5ToJson(lineView);
           parsed = nlohmann::ordered_json::parse(fixed, nullptr, false, true);
         }
         if (parsed.is_discarded())

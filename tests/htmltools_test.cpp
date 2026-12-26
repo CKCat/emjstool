@@ -96,6 +96,10 @@ TEST(HTMLTest, DecodeEdgeCases) {
     // Note: nlohmann/json and some string impls might struggle with \0, 
     // but std::string handles it.
     EXPECT_EQ(html_decode(null_ent), expected_null);
+
+    // Performance regression guard: many '&' with no ';' must stay O(N)
+    std::string manyAmps(100000, '&');
+    EXPECT_EQ(html_decode(manyAmps), manyAmps);
 }
 
 int main(int argc, char **argv) {

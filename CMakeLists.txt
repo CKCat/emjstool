@@ -25,6 +25,8 @@ add_library(jstool SHARED
     src/jsonl_utils.h
     src/json_locator.cpp
     src/json_locator.h
+    src/json_stream.cpp
+    src/json_stream.h
     src/hash_utils.cpp
     src/hash_utils.h
     src/icon_utils.h
@@ -42,7 +44,8 @@ add_library(jstool SHARED
     src/jstool.def
 )
 
-target_include_directories(jstool PRIVATE src src/include src/res src/nlohmann)
+target_include_directories(jstool PRIVATE src src/res)
+target_include_directories(jstool SYSTEM PRIVATE src/include src/nlohmann)
 
 # --- Testing ---
 include(FetchContent)
@@ -104,6 +107,20 @@ target_include_directories(json_locator_test PRIVATE src)
 target_link_libraries(json_locator_test GTest::gtest_main)
 add_test(NAME JSONLocatorTest COMMAND json_locator_test)
 
+add_executable(json_stream_test
+    tests/json_stream_test.cpp
+    src/json_stream.cpp
+    src/json_utils.cpp
+    src/jsonl_utils.cpp
+)
+target_include_directories(json_stream_test PRIVATE src)
+target_include_directories(json_stream_test SYSTEM PRIVATE src/nlohmann)
+target_link_libraries(json_stream_test GTest::gtest_main)
+if(MSVC)
+    target_compile_options(json_stream_test PRIVATE /W4 /external:W0 /external:anglebrackets)
+endif()
+add_test(NAME JSONStreamTest COMMAND json_stream_test)
+
 add_executable(icon_metrics_test tests/icon_metrics_test.cpp)
 target_include_directories(icon_metrics_test PRIVATE src)
 target_link_libraries(icon_metrics_test GTest::gtest_main)
@@ -164,6 +181,15 @@ target_link_libraries(jstool PRIVATE
 
 # Compiler specific options for MSVC
 if(MSVC)
+    target_compile_options(jstool PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:/W4>
+        $<$<COMPILE_LANGUAGE:CXX>:/external:W0>
+        $<$<COMPILE_LANGUAGE:CXX>:/external:anglebrackets>
+        $<$<CONFIG:Release>:/GL>
+    )
+    target_link_options(jstool PRIVATE
+        $<$<CONFIG:Release>:/LTCG>
+    )
     # Use static CRT (/MT for release, /MTd for debug) to match vcxproj
     set_property(TARGET jstool PROPERTY 
         MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")

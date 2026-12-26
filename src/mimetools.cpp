@@ -8,21 +8,49 @@
 #include <array>
 #include <climits>
 #include <cstdint>
+#include <exception>
 #include <mutex>
 #include <string>
-#include <vector>
+#include <string_view>
 
 namespace MimeTools {
 
 namespace {
 
-static constexpr char HEX_UPPER[] = "0123456789ABCDEF";
-static constexpr char HEX_LOWER[] = "0123456789abcdef";
-static constexpr char B64_CHARS[] =
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+constexpr char HEX_UPPER[] = "0123456789ABCDEF";
+constexpr char HEX_LOWER[] = "0123456789abcdef";
+
+constexpr std::array<int8_t, 256> MakeDecodeTable(const char *alphabet,
+                                                  bool allowUrlSafeAlias) noexcept {
+  std::array<int8_t, 256> t{};
+  for (int i = 0; i < 256; ++i)
+    t[static_cast<size_t>(i)] = -1;
+  for (int i = 0; i < 64; ++i)
+    t[static_cast<unsigned char>(alphabet[i])] = static_cast<int8_t>(i);
+  if (allowUrlSafeAlias) {
+    if (t[static_cast<unsigned char>('-')] == -1)
+      t[static_cast<unsigned char>('-')] = 62;
+    if (t[static_cast<unsigned char>('_')] == -1)
+      t[static_cast<unsigned char>('_')] = 63;
+  }
+  return t;
+}
+
+constexpr std::array<int8_t, 256> kStdDecodeTableAlias =
+    MakeDecodeTable(kBase64StdAlphabet, true);
+constexpr std::array<int8_t, 256> kStdDecodeTableStrict =
+    MakeDecodeTable(kBase64StdAlphabet, false);
+constexpr std::array<int8_t, 256> kUrlDecodeTable =
+    MakeDecodeTable(kBase64UrlAlphabet, false);
+constexpr std::array<int8_t, 256> kUnixCryptDecodeTable =
+    MakeDecodeTable(kBase64UnixCryptAlphabet, false);
+constexpr std::array<int8_t, 256> kImapDecodeTable =
+    MakeDecodeTable(kBase64ImapAlphabet, false);
 
 bool CopyUtf8ToClipboard(HWND hwndOwner, const std::string &textUtf8) {
-  const std::wstring textW = utf8_to_utf16(textUtf8);
+  std::wstring textW;
+  if (!TryUtf8ToUtf16(textUtf8, textW))
+    return false;
   if (!OpenClipboard(hwndOwner))
     return false;
   EmptyClipboard();
@@ -43,11 +71,11 @@ bool CopyUtf8ToClipboard(HWND hwndOwner, const std::string &textUtf8) {
   return ok;
 }
 
-std::array<int8_t, 256> BuildBase64DecodeTable(const std::string &alphabet,
+std::array<int8_t, 256> BuildCustomDecodeTable(const std::string &alphabet,
                                                bool allowUrlSafeAlias) noexcept {
   std::array<int8_t, 256> t{};
   for (int i = 0; i < 256; ++i)
-    t[i] = -1;
+    t[static_cast<size_t>(i)] = -1;
   for (size_t i = 0; i < 64 && i < alphabet.size(); ++i) {
     t[static_cast<unsigned char>(alphabet[i])] = static_cast<int8_t>(i);
   }
@@ -83,23 +111,15 @@ constexpr int HexVal(unsigned char c) noexcept {
   return -1;
 }
 
-constexpr std::array<int8_t, 256> MakeBase64Table() noexcept {
-  std::array<int8_t, 256> t{};
-  for (int i = 0; i < 256; ++i)
-    t[i] = -1;
-  for (int i = 0; i < 64; ++i)
-    t[static_cast<unsigned char>(B64_CHARS[i])] = static_cast<int8_t>(i);
-  // Base64URL support (RFC 4648 Section 5)
-  t[static_cast<unsigned char>('-')] = 62;
-  t[static_cast<unsigned char>('_')] = 63;
-  return t;
-}
-
-static constexpr std::array<int8_t, 256> B64_TABLE = MakeBase64Table();
-
 constexpr bool IsUrlUnreserved(unsigned char c) noexcept {
   return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
          (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~';
+}
+
+constexpr bool IsHexDelim(char ch) noexcept {
+  return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\v' ||
+         ch == '\f' || ch == ':' || ch == ',' || ch == ';' || ch == '{' ||
+         ch == '}' || ch == '[' || ch == ']' || ch == '(' || ch == ')';
 }
 
 void AppendUtf8CodePoint(std::string &out, uint32_t uni) {
@@ -121,11 +141,11 @@ void AppendUtf8CodePoint(std::string &out, uint32_t uni) {
 }
 
 struct NamedEntity {
-  const char *name;
+  std::string_view name;
   uint32_t codePoint;
 };
 
-static constexpr NamedEntity NAMED_ENTITIES[] = {
+constexpr NamedEntity NAMED_ENTITIES[] = {
     {"lt", '<'},        {"gt", '>'},        {"amp", '&'},       {"quot", '"'},
     {"apos", '\''},     {"nbsp", 0x00A0},   {"copy", 0x00A9},   {"reg", 0x00AE},
     {"trade", 0x2122},  {"mdash", 0x2014},  {"ndash", 0x2013},  {"hellip", 0x2026},
@@ -135,7 +155,7 @@ static constexpr NamedEntity NAMED_ENTITIES[] = {
     {"euro", 0x20AC},   {"pound", 0x00A3},  {"yen", 0x00A5},    {"cent", 0x00A2},
 };
 
-bool LookupNamedEntity(const std::string &entity, uint32_t &outCodePoint) {
+bool LookupNamedEntity(std::string_view entity, uint32_t &outCodePoint) noexcept {
   for (const auto &entry : NAMED_ENTITIES) {
     if (entity == entry.name) {
       outCodePoint = entry.codePoint;
@@ -145,17 +165,39 @@ bool LookupNamedEntity(const std::string &entity, uint32_t &outCodePoint) {
   return false;
 }
 
-std::wstring GetTargetText(HWND hwndView, bool requireSelection, bool &ok) {
+struct TargetSelection {
+  bool allSelected = false;
+  POINT_PTR oldStart{0, 0};
+  POINT_PTR oldEnd{0, 0};
+
+  void Restore(HWND hwndView) const noexcept {
+    if (allSelected && hwndView != nullptr && IsWindow(hwndView)) {
+      Editor_SetCaretPos(hwndView, POS_LOGICAL_W,
+                         const_cast<POINT_PTR *>(&oldStart));
+      Editor_SetCaretPosEx(hwndView, POS_LOGICAL_W,
+                           const_cast<POINT_PTR *>(&oldEnd), TRUE);
+    }
+  }
+};
+
+std::wstring GetTargetText(HWND hwndView, bool requireSelection, bool &ok,
+                           TargetSelection &sel) {
   ok = false;
-  UINT_PTR nLen = Editor_GetSelTextW(hwndView, 0, NULL);
+  sel = {};
+  Editor_GetSelStart(hwndView, POS_LOGICAL_W, &sel.oldStart);
+  Editor_GetSelEnd(hwndView, POS_LOGICAL_W, &sel.oldEnd);
+
+  UINT_PTR nLen = Editor_GetSelTextW(hwndView, 0, nullptr);
   if (nLen <= 1) {
     if (requireSelection) {
       Editor_SetStatusW(hwndView, L"Please select text first.");
       return {};
     }
     Editor_ExecCommand(hwndView, EEID_EDIT_SELECT_ALL);
-    nLen = Editor_GetSelTextW(hwndView, 0, NULL);
+    sel.allSelected = true;
+    nLen = Editor_GetSelTextW(hwndView, 0, nullptr);
     if (nLen <= 1) {
+      sel.Restore(hwndView);
       Editor_SetStatusW(hwndView, L"Document is empty.");
       return {};
     }
@@ -168,9 +210,10 @@ std::wstring GetTargetText(HWND hwndView, bool requireSelection, bool &ok) {
 }
 
 void ReplaceTargetText(HWND hwndView, const std::string &resultUtf8,
-                       LPCWSTR statusMsg) {
+                       LPCWSTR statusMsg, const TargetSelection &sel) {
   const bool hasNull = (resultUtf8.find('\0') != std::string::npos);
   std::wstring resultW;
+  bool convOk = false;
   if (hasNull) {
     std::string sanitized;
     sanitized.reserve(resultUtf8.size());
@@ -178,28 +221,67 @@ void ReplaceTargetText(HWND hwndView, const std::string &resultUtf8,
       if (c != '\0')
         sanitized.push_back(c);
     }
-    resultW = utf8_to_utf16(sanitized);
-    Editor_InsertW(hwndView, resultW.c_str());
-    Editor_SetStatusW(
-        hwndView, L"Completed (warning: embedded NUL bytes were stripped).");
+    convOk = TryUtf8ToUtf16(sanitized, resultW);
+  } else {
+    convOk = TryUtf8ToUtf16(resultUtf8, resultW);
+  }
+  if (!convOk) {
+    sel.Restore(hwndView);
+    Editor_SetStatusW(hwndView, L"Text too large or encoding conversion failed.");
     return;
   }
-  resultW = utf8_to_utf16(resultUtf8);
   Editor_InsertW(hwndView, resultW.c_str());
-  if (statusMsg) {
+  if (hasNull) {
+    Editor_SetStatusW(
+        hwndView, L"Completed (warning: embedded NUL bytes were stripped).");
+  } else if (statusMsg != nullptr) {
     Editor_SetStatusW(hwndView, statusMsg);
+  }
+}
+
+void ReportMimeException(HWND hwndView, const std::string &msg,
+                         const TargetSelection &sel) noexcept {
+  try {
+    sel.Restore(hwndView);
+    if (hwndView != nullptr && IsWindow(hwndView)) {
+      std::wstring status = L"MimeTools Error: ";
+      std::wstring wMsg;
+      if (TryUtf8ToUtf16(msg, wMsg)) {
+        status += wMsg;
+      } else {
+        status += L"unexpected error.";
+      }
+      Editor_SetStatusW(hwndView, status.c_str());
+    }
+  } catch (...) {
   }
 }
 
 template <typename Fn>
 void RunTextTransform(HWND hwndView, bool requireSelection, Fn &&fn,
                       LPCWSTR statusMsg) {
-  bool ok = false;
-  std::wstring target = GetTargetText(hwndView, requireSelection, ok);
-  if (!ok)
-    return;
-  std::string out = fn(utf16_to_utf8(target));
-  ReplaceTargetText(hwndView, out, statusMsg);
+  TargetSelection sel;
+  try {
+    bool ok = false;
+    std::wstring target = GetTargetText(hwndView, requireSelection, ok, sel);
+    if (!ok)
+      return;
+    std::string targetUtf8;
+    if (!TryUtf16ToUtf8(target, targetUtf8)) {
+      sel.Restore(hwndView);
+      Editor_SetStatusW(hwndView,
+                        L"Text too large or encoding conversion failed.");
+      return;
+    }
+    target.clear();
+    target.shrink_to_fit();
+    std::string out = fn(targetUtf8);
+    ReplaceTargetText(hwndView, out, statusMsg, sel);
+  } catch (const std::exception &e) {
+    ReportMimeException(hwndView, e.what(), sel);
+  } catch (...) {
+    ReportMimeException(hwndView, "unexpected error.", sel);
+  }
 }
 
 } // namespace
@@ -215,63 +297,101 @@ std::string base64_encode_ex(const std::string &in, const Base64Options &opts,
   const char padCh = (valid && opts.padChar != '\0') ? opts.padChar : '=';
   const int wrap =
       (opts.lineWrap == 64 || opts.lineWrap == 76) ? opts.lineWrap : 0;
+  const std::string_view lineSep = eol.empty() ? std::string_view("\r\n")
+                                               : std::string_view(eol);
 
-  std::string raw;
-  raw.reserve(((in.size() + 2) / 3) * 4);
-  int val = 0, valb = -6;
+  const size_t rawEst = ((in.size() + 2) / 3) * 4;
+  const size_t wrapExtra =
+      (wrap > 0 && rawEst > static_cast<size_t>(wrap))
+          ? ((rawEst - 1) / static_cast<size_t>(wrap)) * lineSep.size()
+          : 0;
+
+  std::string out;
+  out.reserve(rawEst + wrapExtra);
+
+  size_t lineLen = 0;
+  size_t emitted = 0;
+  auto emitChar = [&](char ch) {
+    if (wrap > 0 && lineLen == static_cast<size_t>(wrap)) {
+      out.append(lineSep);
+      lineLen = 0;
+    }
+    out.push_back(ch);
+    ++lineLen;
+    ++emitted;
+  };
+
+  int val = 0;
+  int valb = -6;
   for (unsigned char c : in) {
     val = (val << 8) + c;
     valb += 8;
     while (valb >= 0) {
-      raw.push_back(alpha[(val >> valb) & 0x3F]);
+      emitChar(alpha[(val >> valb) & 0x3F]);
       valb -= 6;
     }
   }
   if (valb > -6)
-    raw.push_back(alpha[((val << 8) >> (valb + 8)) & 0x3F]);
+    emitChar(alpha[((val << 8) >> (valb + 8)) & 0x3F]);
   if (emitPad) {
-    while (raw.size() % 4 != 0)
-      raw.push_back(padCh);
+    while (emitted % 4 != 0)
+      emitChar(padCh);
   }
-
-  if (wrap <= 0 || raw.size() <= static_cast<size_t>(wrap))
-    return raw;
-
-  const std::string lineSep = eol.empty() ? "\r\n" : eol;
-  std::string wrapped;
-  wrapped.reserve(raw.size() + (raw.size() / static_cast<size_t>(wrap)) * lineSep.size());
-  for (size_t i = 0; i < raw.size(); i += static_cast<size_t>(wrap)) {
-    if (i > 0)
-      wrapped.append(lineSep);
-    wrapped.append(raw, i,
-                   (std::min)(static_cast<size_t>(wrap), raw.size() - i));
-  }
-  return wrapped;
+  return out;
 }
 
 TransformResult base64_decode_ex(const std::string &in,
                                  const Base64Options &opts) {
   const bool valid =
       ValidateBase64Config(opts.alphabet, opts.emitPadding, opts.padChar).ok;
-  const std::string &alpha = valid ? opts.alphabet : std::string(kBase64StdAlphabet);
   const bool allowAlias =
       (opts.preset == Base64Preset::kStandard && !opts.strictDecode);
-  const auto table = BuildBase64DecodeTable(alpha, allowAlias);
+  const bool emitPad = valid ? opts.emitPadding : true;
   const char padCh = (valid && opts.padChar != '\0') ? opts.padChar : '=';
+
+  const std::array<int8_t, 256> *tablePtr = nullptr;
+  std::array<int8_t, 256> customTable{};
+  const std::string_view alphaView =
+      valid ? std::string_view(opts.alphabet)
+            : std::string_view(kBase64StdAlphabet);
+
+  if (alphaView == kBase64StdAlphabet) {
+    tablePtr = allowAlias ? &kStdDecodeTableAlias : &kStdDecodeTableStrict;
+  } else if (alphaView == kBase64UrlAlphabet) {
+    tablePtr = &kUrlDecodeTable;
+  } else if (alphaView == kBase64UnixCryptAlphabet) {
+    tablePtr = &kUnixCryptDecodeTable;
+  } else if (alphaView == kBase64ImapAlphabet) {
+    tablePtr = &kImapDecodeTable;
+  } else {
+    customTable = BuildCustomDecodeTable(std::string(alphaView), allowAlias);
+    tablePtr = &customTable;
+  }
+  const auto &table = *tablePtr;
 
   std::string out;
   out.reserve((in.size() * 3) / 4);
-  int val = 0, valb = -8;
+  int val = 0;
+  int valb = -8;
   bool seenPad = false;
+  size_t dataCount = 0;
+  size_t padCount = 0;
 
   for (size_t i = 0; i < in.size(); ++i) {
     const unsigned char c = static_cast<unsigned char>(in[i]);
     if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
       continue;
     }
-    if (c == static_cast<unsigned char>(padCh) ||
-        (!opts.strictDecode && c == '=')) {
+    const bool isConfiguredPad =
+        emitPad && c == static_cast<unsigned char>(padCh);
+    const bool isLegacyAliasPad =
+        !opts.strictDecode && c == '=' && table[static_cast<unsigned char>('=')] == -1;
+    if (isConfiguredPad || isLegacyAliasPad) {
       seenPad = true;
+      ++padCount;
+      if (opts.strictDecode && padCount > 2) {
+        return {false, "", "Invalid Base64 padding length."};
+      }
       continue;
     }
     const int d = table[c];
@@ -292,11 +412,21 @@ TransformResult base64_decode_ex(const std::string &in,
       }
       break;
     }
+    ++dataCount;
     val = (val << 6) + d;
     valb += 6;
     if (valb >= 0) {
       out.push_back(static_cast<char>((val >> valb) & 0xFF));
       valb -= 8;
+    }
+  }
+
+  if (opts.strictDecode) {
+    if (dataCount % 4 == 1) {
+      return {false, "", "Invalid Base64 length (dangling single character)."};
+    }
+    if (padCount > 0 && (dataCount + padCount) % 4 != 0) {
+      return {false, "", "Invalid Base64 padding length."};
     }
   }
   return {true, std::move(out), ""};
@@ -441,32 +571,62 @@ std::string hex_encode_ex(const std::string &in, const HexOptions &opts) {
   if (in.empty())
     return {};
   const char *hex = opts.uppercase ? HEX_UPPER : HEX_LOWER;
+  const size_t n = in.size();
   std::string out;
-  out.reserve(in.size() * 5);
-  for (size_t i = 0; i < in.size(); ++i) {
-    const unsigned char c = static_cast<unsigned char>(in[i]);
-    switch (opts.separator) {
-    case HexSeparator::kSpace:
+
+  switch (opts.separator) {
+  case HexSeparator::kNone:
+    out.reserve(n * 2);
+    for (size_t i = 0; i < n; ++i) {
+      const unsigned char c = static_cast<unsigned char>(in[i]);
+      out.push_back(hex[c >> 4]);
+      out.push_back(hex[c & 0x0F]);
+    }
+    break;
+  case HexSeparator::kSpace:
+    out.reserve(n * 3 - 1);
+    for (size_t i = 0; i < n; ++i) {
       if (i > 0)
         out.push_back(' ');
-      break;
-    case HexSeparator::kNone:
-      break;
-    case HexSeparator::kColon:
+      const unsigned char c = static_cast<unsigned char>(in[i]);
+      out.push_back(hex[c >> 4]);
+      out.push_back(hex[c & 0x0F]);
+    }
+    break;
+  case HexSeparator::kColon:
+    out.reserve(n * 3 - 1);
+    for (size_t i = 0; i < n; ++i) {
       if (i > 0)
         out.push_back(':');
-      break;
-    case HexSeparator::kBackslashX:
-      out += "\\x";
-      break;
-    case HexSeparator::kCArray:
-      if (i > 0)
-        out += ", ";
-      out += "0x";
-      break;
+      const unsigned char c = static_cast<unsigned char>(in[i]);
+      out.push_back(hex[c >> 4]);
+      out.push_back(hex[c & 0x0F]);
     }
-    out.push_back(hex[c >> 4]);
-    out.push_back(hex[c & 0x0F]);
+    break;
+  case HexSeparator::kBackslashX:
+    out.reserve(n * 4);
+    for (size_t i = 0; i < n; ++i) {
+      const unsigned char c = static_cast<unsigned char>(in[i]);
+      out.push_back('\\');
+      out.push_back('x');
+      out.push_back(hex[c >> 4]);
+      out.push_back(hex[c & 0x0F]);
+    }
+    break;
+  case HexSeparator::kCArray:
+    out.reserve(n * 6 - 2);
+    for (size_t i = 0; i < n; ++i) {
+      if (i > 0) {
+        out.push_back(',');
+        out.push_back(' ');
+      }
+      const unsigned char c = static_cast<unsigned char>(in[i]);
+      out.push_back('0');
+      out.push_back('x');
+      out.push_back(hex[c >> 4]);
+      out.push_back(hex[c & 0x0F]);
+    }
+    break;
   }
   return out;
 }
@@ -475,34 +635,46 @@ std::string hex_decode_ex(const std::string &in) {
   std::string res;
   res.reserve(in.size() / 2);
   size_t i = 0;
-  auto skipDelims = [&]() {
-    while (i < in.size()) {
-      const char ch = in[i];
-      if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\v' ||
-          ch == '\f' || ch == ':' || ch == ',' || ch == ';') {
-        ++i;
-        continue;
-      }
-      if ((ch == '0' || ch == '\\') && i + 1 < in.size() &&
-          (in[i + 1] == 'x' || in[i + 1] == 'X')) {
-        i += 2;
-        continue;
-      }
+  const size_t n = in.size();
+
+  while (i < n) {
+    while (i < n && IsHexDelim(in[i]))
+      ++i;
+    if (i >= n)
       break;
+
+    // Skip optional 0x / \x prefix at start of token
+    if ((in[i] == '0' || in[i] == '\\') && i + 1 < n &&
+        (in[i + 1] == 'x' || in[i + 1] == 'X')) {
+      i += 2;
+      if (i >= n || IsHexDelim(in[i]))
+        continue;
     }
-  };
-  while (i < in.size()) {
-    skipDelims();
-    if (i >= in.size())
-      break;
-    const unsigned char c1 = static_cast<unsigned char>(in[i++]);
-    skipDelims();
-    if (i >= in.size())
-      break;
-    const unsigned char c2 = static_cast<unsigned char>(in[i++]);
-    const int hi = HexVal(c1);
-    const int lo = HexVal(c2);
-    if (hi >= 0 && lo >= 0) {
+
+    const size_t tokStart = i;
+    bool allHex = true;
+    while (i < n && !IsHexDelim(in[i])) {
+      // Stop before a new \x escaped byte sequence inside packed strings like \x48\x69
+      if (i > tokStart && in[i] == '\\' && i + 1 < n &&
+          (in[i + 1] == 'x' || in[i + 1] == 'X')) {
+        break;
+      }
+      if (HexVal(static_cast<unsigned char>(in[i])) < 0) {
+        allHex = false;
+      }
+      ++i;
+    }
+
+    const size_t tokLen = i - tokStart;
+    if (!allHex || tokLen < 2) {
+      continue;
+    }
+    const size_t pairCount = tokLen / 2;
+    for (size_t k = 0; k < pairCount; ++k) {
+      const int hi =
+          HexVal(static_cast<unsigned char>(in[tokStart + k * 2]));
+      const int lo =
+          HexVal(static_cast<unsigned char>(in[tokStart + k * 2 + 1]));
       res.push_back(static_cast<char>((hi << 4) | lo));
     }
   }
@@ -518,7 +690,9 @@ std::string hex_decode(const std::string &in) { return hex_decode_ex(in); }
 // --- SAML 算法实现 ---
 
 std::string saml_decode(const std::string &in) {
-  std::string stage1 = url_decode(in);
+  // Never treat literal '+' as space: raw (already URL-decoded) Base64 uses '+'
+  std::string stage1 =
+      url_decode_ex(in, UrlOptions{/*spaceAsPlus=*/false, /*decodePlusAsSpace=*/false});
   std::string compressed = base64_decode(stage1);
   if (compressed.empty())
     return in;
@@ -535,12 +709,13 @@ std::string saml_decode(const std::string &in) {
     cap = kMaxDecompressed;
 
   while (cap <= kMaxDecompressed) {
-    std::vector<unsigned char> dest(cap);
+    std::string dest(cap, '\0');
     unsigned int destLen = static_cast<unsigned int>(cap);
     int res = tinf_uncompress(dest.data(), &destLen, compressed.data(),
                               static_cast<unsigned int>(compressed.size()));
     if (res == TINF_OK) {
-      return std::string(reinterpret_cast<const char *>(dest.data()), destLen);
+      dest.resize(destLen);
+      return dest;
     }
     if (res == TINF_BUF_ERROR && cap < kMaxDecompressed) {
       cap = (cap > kMaxDecompressed / 2) ? kMaxDecompressed : cap * 2;
@@ -607,11 +782,18 @@ std::string html_encode_ex(const std::string &in, const HtmlOptions &opts) {
       }
 
       if (valid) {
-        char buf[16];
-        int written = snprintf(buf, sizeof(buf), "&#x%X;", uni);
-        if (written > 0 && static_cast<size_t>(written) < sizeof(buf)) {
-          out.append(buf, static_cast<size_t>(written));
+        char digits[8];
+        int count = 0;
+        uint32_t v = uni;
+        do {
+          digits[count++] = HEX_UPPER[v & 0x0F];
+          v >>= 4;
+        } while (v != 0);
+        out += "&#x";
+        while (count > 0) {
+          out.push_back(digits[--count]);
         }
+        out.push_back(';');
         i += extra;
       } else {
         // Keep malformed lead byte without consuming subsequent bytes
@@ -629,11 +811,24 @@ std::string html_encode(const std::string &in) {
 std::string html_decode(const std::string &in) {
   std::string out;
   out.reserve(in.size());
-  for (size_t i = 0; i < in.length(); ++i) {
+  const size_t n = in.length();
+  for (size_t i = 0; i < n; ++i) {
     if (in[i] == '&') {
-      const size_t end = in.find(';', i + 1);
-      if (end != std::string::npos && end > i + 1 && end - i <= 16) {
-        const std::string entity = in.substr(i + 1, end - i - 1);
+      // Bounded lookahead of at most 16 bytes guarantees O(N) worst-case time
+      const size_t limit = (std::min)(n, i + 17);
+      size_t end = n;
+      for (size_t j = i + 1; j < limit; ++j) {
+        if (in[j] == ';') {
+          end = j;
+          break;
+        }
+        if (in[j] == '&') {
+          break;
+        }
+      }
+
+      if (end < n && end > i + 1) {
+        const std::string_view entity(in.data() + i + 1, end - i - 1);
         uint32_t uni = 0;
         bool found = false;
 
@@ -708,27 +903,45 @@ namespace {
 
 void RunHashAction(HWND hwndView, LPCWSTR algo, LPCWSTR label,
                    const PluginOptions &opts) {
-  bool ok = false;
-  std::wstring target = GetTargetText(hwndView, true, ok);
-  if (!ok)
-    return;
-  const std::string raw = HashTools::ComputeHashBytes(algo, utf16_to_utf8(target));
-  const std::string digest = format_hash_digest(raw, opts.hash.format);
-  if (digest.empty()) {
-    Editor_SetStatusW(hwndView, L"Hash computation failed.");
-    return;
-  }
-  if (opts.hash.action == HashOutputAction::kCopyToClipboard) {
-    if (CopyUtf8ToClipboard(hwndView, digest)) {
-      std::wstring msg = std::wstring(label) + L" copied: " + utf8_to_utf16(digest);
-      Editor_SetStatusW(hwndView, msg.c_str());
-    } else {
-      Editor_SetStatusW(hwndView, L"Failed to copy hash to clipboard.");
+  TargetSelection sel;
+  try {
+    bool ok = false;
+    std::wstring target = GetTargetText(hwndView, true, ok, sel);
+    if (!ok)
+      return;
+    std::string targetUtf8;
+    if (!TryUtf16ToUtf8(target, targetUtf8)) {
+      sel.Restore(hwndView);
+      Editor_SetStatusW(hwndView,
+                        L"Text too large or encoding conversion failed.");
+      return;
     }
-    return;
+    target.clear();
+    target.shrink_to_fit();
+    const std::string raw = HashTools::ComputeHashBytes(algo, targetUtf8);
+    const std::string digest = format_hash_digest(raw, opts.hash.format);
+    if (digest.empty()) {
+      sel.Restore(hwndView);
+      Editor_SetStatusW(hwndView, L"Hash computation failed.");
+      return;
+    }
+    if (opts.hash.action == HashOutputAction::kCopyToClipboard) {
+      if (CopyUtf8ToClipboard(hwndView, digest)) {
+        std::wstring msg =
+            std::wstring(label) + L" copied: " + utf8_to_utf16(digest);
+        Editor_SetStatusW(hwndView, msg.c_str());
+      } else {
+        Editor_SetStatusW(hwndView, L"Failed to copy hash to clipboard.");
+      }
+      return;
+    }
+    std::wstring doneMsg = std::wstring(label) + L" hash computed.";
+    ReplaceTargetText(hwndView, digest, doneMsg.c_str(), sel);
+  } catch (const std::exception &e) {
+    ReportMimeException(hwndView, e.what(), sel);
+  } catch (...) {
+    ReportMimeException(hwndView, "unexpected error.", sel);
   }
-  std::wstring doneMsg = std::wstring(label) + L" hash computed.";
-  ReplaceTargetText(hwndView, digest, doneMsg.c_str());
 }
 
 } // namespace
@@ -745,28 +958,60 @@ void DecodeHtml(HWND hwndView) {
 }
 
 void EncodeBase64(HWND hwndView, const PluginOptions &opts) {
-  bool ok = false;
-  std::wstring target = GetTargetText(hwndView, false, ok);
-  if (!ok)
-    return;
-  const std::string eol = ResolveBase64Eol(opts, target);
-  std::string out = base64_encode_ex(utf16_to_utf8(target), opts.base64, eol);
-  ReplaceTargetText(hwndView, out, L"Base64 encoded.");
+  TargetSelection sel;
+  try {
+    bool ok = false;
+    std::wstring target = GetTargetText(hwndView, false, ok, sel);
+    if (!ok)
+      return;
+    const std::string eol = ResolveBase64Eol(opts, target);
+    std::string targetUtf8;
+    if (!TryUtf16ToUtf8(target, targetUtf8)) {
+      sel.Restore(hwndView);
+      Editor_SetStatusW(hwndView,
+                        L"Text too large or encoding conversion failed.");
+      return;
+    }
+    target.clear();
+    target.shrink_to_fit();
+    std::string out = base64_encode_ex(targetUtf8, opts.base64, eol);
+    ReplaceTargetText(hwndView, out, L"Base64 encoded.", sel);
+  } catch (const std::exception &e) {
+    ReportMimeException(hwndView, e.what(), sel);
+  } catch (...) {
+    ReportMimeException(hwndView, "unexpected error.", sel);
+  }
 }
 
 void DecodeBase64(HWND hwndView, const PluginOptions &opts) {
-  bool ok = false;
-  std::wstring target = GetTargetText(hwndView, false, ok);
-  if (!ok)
-    return;
-  const TransformResult res =
-      base64_decode_ex(utf16_to_utf8(target), opts.base64);
-  if (!res.ok) {
-    std::wstring err = L"Base64 Error: " + utf8_to_utf16(res.error);
-    Editor_SetStatusW(hwndView, err.c_str());
-    return;
+  TargetSelection sel;
+  try {
+    bool ok = false;
+    std::wstring target = GetTargetText(hwndView, false, ok, sel);
+    if (!ok)
+      return;
+    std::string targetUtf8;
+    if (!TryUtf16ToUtf8(target, targetUtf8)) {
+      sel.Restore(hwndView);
+      Editor_SetStatusW(hwndView,
+                        L"Text too large or encoding conversion failed.");
+      return;
+    }
+    target.clear();
+    target.shrink_to_fit();
+    const TransformResult res = base64_decode_ex(targetUtf8, opts.base64);
+    if (!res.ok) {
+      sel.Restore(hwndView);
+      std::wstring err = L"Base64 Error: " + utf8_to_utf16(res.error);
+      Editor_SetStatusW(hwndView, err.c_str());
+      return;
+    }
+    ReplaceTargetText(hwndView, res.value, L"Base64 decoded.", sel);
+  } catch (const std::exception &e) {
+    ReportMimeException(hwndView, e.what(), sel);
+  } catch (...) {
+    ReportMimeException(hwndView, "unexpected error.", sel);
   }
-  ReplaceTargetText(hwndView, res.value, L"Base64 decoded.");
 }
 
 void EncodeUrl(HWND hwndView, const PluginOptions &opts) {
@@ -828,18 +1073,33 @@ void HashSHA512(HWND hwndView, const PluginOptions &opts) {
 }
 
 void ConvertTimestamp(HWND hwndView, const PluginOptions &opts) {
-  bool ok = false;
-  std::wstring target = GetTargetText(hwndView, true, ok);
-  if (!ok)
-    return;
-  TimeTools::ConvertResult res =
-      TimeTools::SmartConvertEx(utf16_to_utf8(target), opts.time);
-  if (!res.ok) {
-    std::wstring err = L"Timestamp Error: " + utf8_to_utf16(res.error);
-    Editor_SetStatusW(hwndView, err.c_str());
-    return;
+  TargetSelection sel;
+  try {
+    bool ok = false;
+    std::wstring target = GetTargetText(hwndView, true, ok, sel);
+    if (!ok)
+      return;
+    std::string targetUtf8;
+    if (!TryUtf16ToUtf8(target, targetUtf8)) {
+      sel.Restore(hwndView);
+      Editor_SetStatusW(hwndView,
+                        L"Text too large or encoding conversion failed.");
+      return;
+    }
+    TimeTools::ConvertResult res =
+        TimeTools::SmartConvertEx(targetUtf8, opts.time);
+    if (!res.ok) {
+      sel.Restore(hwndView);
+      std::wstring err = L"Timestamp Error: " + utf8_to_utf16(res.error);
+      Editor_SetStatusW(hwndView, err.c_str());
+      return;
+    }
+    ReplaceTargetText(hwndView, res.value, L"Timestamp converted.", sel);
+  } catch (const std::exception &e) {
+    ReportMimeException(hwndView, e.what(), sel);
+  } catch (...) {
+    ReportMimeException(hwndView, "unexpected error.", sel);
   }
-  ReplaceTargetText(hwndView, res.value, L"Timestamp converted.");
 }
 
 } // namespace MimeTools

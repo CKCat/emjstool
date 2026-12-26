@@ -120,3 +120,35 @@ TEST(JsonLocatorTest, Json5CrLfLineContinuationKey) {
   EXPECT_EQ(doc.substr(s.startOffset, s.endOffset - s.startOffset),
             L"'hello \\\r\nworld'");
 }
+
+TEST(JsonLocatorTest, EmptyKeyDistinguishedFromRoot) {
+  std::wstring doc = LR"({"": {"a": 1}})";
+  SourceSpan root = LocateJsonPointer(doc, "");
+  ASSERT_TRUE(root.found);
+  EXPECT_EQ(root.startOffset, 0u);
+
+  SourceSpan emptyKey = LocateJsonPointer(doc, "/");
+  ASSERT_TRUE(emptyKey.found);
+  EXPECT_EQ(doc.substr(emptyKey.startOffset, emptyKey.endOffset - emptyKey.startOffset),
+            LR"("")");
+
+  SourceSpan nested = LocateJsonPointer(doc, "//a");
+  ASSERT_TRUE(nested.found);
+  EXPECT_EQ(doc.substr(nested.startOffset, nested.endOffset - nested.startOffset),
+            LR"("a")");
+}
+
+TEST(JsonLocatorTest, DuplicateKeysMatchLastDefinition) {
+  std::wstring doc = LR"({"a": 1, "a": 2})";
+  SourceSpan s = LocateJsonPointer(doc, "/a");
+  ASSERT_TRUE(s.found);
+  EXPECT_EQ(doc.substr(s.startOffset, s.endOffset - s.startOffset), LR"("a")");
+  EXPECT_GT(s.startOffset, 7u);
+}
+
+TEST(JsonLocatorTest, JsonLinesSupportsCrOnlyLineEndings) {
+  std::wstring doc = L"{\"a\":1}\r{\"b\":2}";
+  SourceSpan s = LocateJsonPointer(doc, "/1/b", true);
+  ASSERT_TRUE(s.found);
+  EXPECT_EQ(doc.substr(s.startOffset, s.endOffset - s.startOffset), LR"("b")");
+}

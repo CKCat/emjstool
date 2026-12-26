@@ -105,6 +105,31 @@ TEST_F(JsonRobustnessTest, JSON5_Features) {
     AssertParse("{'s': 'hello \\\nworld', \"t\": \"a\\\r\nb\"}", true, "Multiline string continuation");
     auto mlJ = json::parse(ConvertJson5ToJson("{'s': 'hello \\\nworld'}"));
     EXPECT_EQ(mlJ["s"].get<std::string>(), "hello world");
+
+    // 9. Trailing decimal point before exponent (5.e2 -> 5.0e2, 5.E+2 -> 5.0E+2)
+    AssertParse("{a: 5.e2, b: 5.E+2}", true, "Trailing decimal before exponent");
+    auto expJ = json::parse(ConvertJson5ToJson("{a: 5.e2, b: 5.E+2}"));
+    EXPECT_DOUBLE_EQ(expJ["a"].get<double>(), 500.0);
+    EXPECT_DOUBLE_EQ(expJ["b"].get<double>(), 500.0);
+
+    // 10. Block comment must not merge adjacent tokens
+    AssertParse("[1/*c*/2]", false, "Block comment separating numbers must not merge");
+
+    // 11. Hex literal followed by decimal point must be rejected
+    AssertParse("{bad: 0x10.5}", false, "Hex float 0x10.5 must fail");
+
+    // 12. JSON5 string escapes: \' in double-quoted, \xHH, \v, \0
+    AssertParse(R"({"q": "it\'s", "x": "\x41", "v": "\v", "z": "\0"})", true, "JSON5 escapes");
+    auto escJ = json::parse(ConvertJson5ToJson(R"({"q": "it\'s", "x": "\x41", "v": "\v", "z": "\0"})"));
+    EXPECT_EQ(escJ["q"].get<std::string>(), "it's");
+    EXPECT_EQ(escJ["x"].get<std::string>(), "A");
+    EXPECT_EQ(escJ["v"].get<std::string>(), "\v");
+    EXPECT_EQ(escJ["z"].get<std::string>(), std::string(1, '\0'));
+
+    // 13. UTF-8 NBSP (C2 A0) and BOM (EF BB BF) skipped as whitespace
+    AssertParse("\xEF\xBB\xBF{\xC2\xA0key\xC2\xA0: 1}", true, "UTF-8 BOM and NBSP whitespace");
+    auto nbspJ = json::parse(ConvertJson5ToJson("\xEF\xBB\xBF{\xC2\xA0key\xC2\xA0: 1}"));
+    EXPECT_EQ(nbspJ["key"].get<int>(), 1);
 }
 
 // --- 极端深度测试 (nst/JSONTestSuite i_ 类别) ---

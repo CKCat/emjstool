@@ -1,8 +1,11 @@
 #include "json_utils.h"
+
 #include <cctype>
 #include <cstdint>
 
 namespace {
+
+constexpr char kHexLower[] = "0123456789abcdef";
 
 bool IsIdentStart(unsigned char c) noexcept {
   return std::isalpha(c) != 0 || c == '_' || c == '$' || c >= 0x80;
@@ -22,11 +25,30 @@ int HexVal(unsigned char c) noexcept {
   return -1;
 }
 
-size_t SkipWsAndComments(const std::string &input, size_t pos) {
+bool IsUtf8Nbsp(std::string_view s, size_t pos) noexcept {
+  return pos + 1 < s.size() && static_cast<unsigned char>(s[pos]) == 0xC2 &&
+         static_cast<unsigned char>(s[pos + 1]) == 0xA0;
+}
+
+bool IsUtf8Bom(std::string_view s, size_t pos) noexcept {
+  return pos + 2 < s.size() && static_cast<unsigned char>(s[pos]) == 0xEF &&
+         static_cast<unsigned char>(s[pos + 1]) == 0xBB &&
+         static_cast<unsigned char>(s[pos + 2]) == 0xBF;
+}
+
+size_t SkipWsAndComments(std::string_view input, size_t pos) noexcept {
   while (pos < input.size()) {
     const unsigned char ch = static_cast<unsigned char>(input[pos]);
     if (std::isspace(ch)) {
       ++pos;
+      continue;
+    }
+    if (IsUtf8Nbsp(input, pos)) {
+      pos += 2;
+      continue;
+    }
+    if (IsUtf8Bom(input, pos)) {
+      pos += 3;
       continue;
     }
     if (ch == '/' && pos + 1 < input.size() && input[pos + 1] == '/') {
@@ -49,9 +71,58 @@ size_t SkipWsAndComments(const std::string &input, size_t pos) {
   return pos;
 }
 
+// Emits JSON5 string escape extensions (\xHH, \v, \0) into standard JSON output.
+// Returns true if handled and advances idx to the last consumed char.
+bool TryEmitJson5StringEscape(std::string_view input, size_t &idx,
+                              bool isDoubleQuote, std::string &out) {
+  const char next = input[idx + 1];
+  if (next == '\n') {
+    ++idx; // JSON5 LF line continuation
+    return true;
+  }
+  if (next == '\r' && idx + 2 < input.size() && input[idx + 2] == '\n') {
+    idx += 2; // JSON5 CRLF line continuation
+    return true;
+  }
+  if (next == 'v') {
+    out += "\\u000b";
+    ++idx;
+    return true;
+  }
+  if (next == '0' &&
+      (idx + 2 >= input.size() ||
+       !(input[idx + 2] >= '0' && input[idx + 2] <= '9'))) {
+    out += "\\u0000";
+    ++idx;
+    return true;
+  }
+  if (next == 'x' && idx + 3 < input.size()) {
+    const int hi = HexVal(static_cast<unsigned char>(input[idx + 2]));
+    const int lo = HexVal(static_cast<unsigned char>(input[idx + 3]));
+    if (hi >= 0 && lo >= 0) {
+      out += "\\u00";
+      out.push_back(kHexLower[hi]);
+      out.push_back(kHexLower[lo]);
+      idx += 3;
+      return true;
+    }
+  }
+  if (next == '\'') {
+    out.push_back('\''); // RFC 8259 forbids \' in double-quoted strings
+    ++idx;
+    return true;
+  }
+  if (!isDoubleQuote && next == '"') {
+    out += "\\\"";
+    ++idx;
+    return true;
+  }
+  return false;
+}
+
 } // namespace
 
-std::string ConvertJson5ToJson(const std::string &input) {
+std::string ConvertJson5ToJson(std::string_view input) {
   std::string out;
   out.reserve(input.size() + input.size() / 5);
   enum class State {
@@ -63,6 +134,7 @@ std::string ConvertJson5ToJson(const std::string &input) {
   };
   State state = State::kNormal;
   bool canStartNumber = true;
+  bool blockHadNewline = false;
 
   for (size_t i = 0; i < input.size(); ++i) {
     const char c = input[i];
@@ -70,6 +142,15 @@ std::string ConvertJson5ToJson(const std::string &input) {
 
     switch (state) {
     case State::kNormal:
+      if (IsUtf8Bom(input, i)) {
+        i += 2;
+        continue;
+      }
+      if (IsUtf8Nbsp(input, i)) {
+        out.push_back(' ');
+        i += 1;
+        continue;
+      }
       if (c == '/' && i + 1 < input.size()) {
         if (input[i + 1] == '/') {
           state = State::kLineComment;
@@ -78,6 +159,7 @@ std::string ConvertJson5ToJson(const std::string &input) {
         }
         if (input[i + 1] == '*') {
           state = State::kBlockComment;
+          blockHadNewline = false;
           ++i;
           continue;
         }
@@ -97,17 +179,20 @@ std::string ConvertJson5ToJson(const std::string &input) {
 
       if (IsIdentStart(uc)) {
         size_t j = i;
-        while (j < input.size() &&
-               IsIdentPart(static_cast<unsigned char>(input[j]))) {
+        while (j < input.size()) {
+          if (IsUtf8Nbsp(input, j) || IsUtf8Bom(input, j))
+            break;
+          if (!IsIdentPart(static_cast<unsigned char>(input[j])))
+            break;
           ++j;
         }
         const size_t k = SkipWsAndComments(input, j);
         if (k < input.size() && input[k] == ':') {
           out.push_back('"');
-          out.append(input, i, j - i);
+          out.append(input.data() + i, j - i);
           out.push_back('"');
         } else {
-          out.append(input, i, j - i);
+          out.append(input.data() + i, j - i);
         }
         i = j - 1;
         canStartNumber = false;
@@ -139,7 +224,11 @@ std::string ConvertJson5ToJson(const std::string &input) {
           }
           ++j;
         }
-        if (j > i + 2 && !overflow) {
+        const bool badSuffix =
+            (j < input.size() &&
+             (input[j] == '.' ||
+              IsIdentPart(static_cast<unsigned char>(input[j]))));
+        if (j > i + 2 && !overflow && !badSuffix) {
           out += std::to_string(val);
           i = j - 1;
           canStartNumber = false;
@@ -155,21 +244,16 @@ std::string ConvertJson5ToJson(const std::string &input) {
         continue;
       }
 
-      // JSON5 trailing decimal point (5. -> 5.0)
+      // JSON5 trailing decimal point (5. -> 5.0, 5.e2 -> 5.0e2)
       if (c == '.' && i > 0 &&
           std::isdigit(static_cast<unsigned char>(input[i - 1]))) {
         const bool nextIsDigit =
             (i + 1 < input.size() &&
              std::isdigit(static_cast<unsigned char>(input[i + 1])));
         if (!nextIsDigit) {
-          const bool nextIsExp =
-              (i + 1 < input.size() &&
-               (input[i + 1] == 'e' || input[i + 1] == 'E'));
-          if (!nextIsExp) {
-            out += ".0";
-            canStartNumber = false;
-            continue;
-          }
+          out += ".0";
+          canStartNumber = false;
+          continue;
         }
       }
 
@@ -193,16 +277,10 @@ std::string ConvertJson5ToJson(const std::string &input) {
       break;
 
     case State::kDoubleString:
-      if (c == '\\') {
-        if (i + 1 < input.size() && input[i + 1] == '\n') {
-          ++i; // JSON5 line continuation
-        } else if (i + 2 < input.size() && input[i + 1] == '\r' &&
-                   input[i + 2] == '\n') {
-          i += 2; // JSON5 CRLF line continuation
-        } else {
+      if (c == '\\' && i + 1 < input.size()) {
+        if (!TryEmitJson5StringEscape(input, i, true, out)) {
           out.push_back(c);
-          if (i + 1 < input.size())
-            out.push_back(input[++i]);
+          out.push_back(input[++i]);
         }
       } else if (c == '"') {
         state = State::kNormal;
@@ -213,24 +291,10 @@ std::string ConvertJson5ToJson(const std::string &input) {
       break;
 
     case State::kSingleString:
-      if (c == '\\') {
-        if (i + 1 < input.size() && input[i + 1] == '\n') {
-          ++i; // JSON5 line continuation
-        } else if (i + 2 < input.size() && input[i + 1] == '\r' &&
-                   input[i + 2] == '\n') {
-          i += 2; // JSON5 CRLF line continuation
-        } else if (i + 1 < input.size()) {
-          const char next = input[++i];
-          if (next == '\'')
-            out.push_back('\'');
-          else if (next == '"')
-            out += "\\\"";
-          else {
-            out.push_back('\\');
-            out.push_back(next);
-          }
-        } else {
-          out.push_back('\\');
+      if (c == '\\' && i + 1 < input.size()) {
+        if (!TryEmitJson5StringEscape(input, i, false, out)) {
+          out.push_back(c);
+          out.push_back(input[++i]);
         }
       } else if (c == '\'') {
         state = State::kNormal;
@@ -252,8 +316,12 @@ std::string ConvertJson5ToJson(const std::string &input) {
     case State::kBlockComment:
       if (c == '*' && i + 1 < input.size() && input[i + 1] == '/') {
         state = State::kNormal;
+        if (!blockHadNewline) {
+          out.push_back(' '); // Prevent merging adjacent tokens like [1/*c*/2]
+        }
         ++i;
       } else if (c == '\n') {
+        blockHadNewline = true;
         out.push_back('\n');
       }
       break;

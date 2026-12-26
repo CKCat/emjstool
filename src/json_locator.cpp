@@ -30,7 +30,7 @@ std::string UnescapeJsonPointerToken(const std::string &token) {
 
 std::vector<std::string> SplitJsonPointer(const std::string &path) {
   std::vector<std::string> parts;
-  if (path.empty() || path == "/")
+  if (path.empty())
     return parts;
   size_t i = (path[0] == '/') ? 1 : 0;
   std::string cur;
@@ -266,7 +266,8 @@ SourceSpan LocateJsonPointer(const std::wstring &text,
   if (p < end && *p == 0xFEFF)
     ++p;
 
-  if (jsonPointer.empty() || jsonPointer == "/") {
+  // Per RFC 6901, "" refers to the whole document, while "/" refers to key "".
+  if (jsonPointer.empty()) {
     return {static_cast<size_t>(p - docStart),
             static_cast<size_t>(p - docStart), true};
   }
@@ -284,11 +285,9 @@ SourceSpan LocateJsonPointer(const std::wstring &text,
     bool foundLine = false;
     while (lineStart < docEnd) {
       const wchar_t *lineEnd = lineStart;
-      while (lineEnd < docEnd && *lineEnd != L'\n')
+      while (lineEnd < docEnd && *lineEnd != L'\n' && *lineEnd != L'\r')
         ++lineEnd;
-      const wchar_t *trimmedEnd =
-          (lineEnd > lineStart && *(lineEnd - 1) == L'\r') ? (lineEnd - 1)
-                                                           : lineEnd;
+      const wchar_t *trimmedEnd = lineEnd;
       if (!IsBlankLineW(lineStart, trimmedEnd)) {
         if (nonEmptyIdx == targetLine) {
           p = lineStart;
@@ -298,7 +297,15 @@ SourceSpan LocateJsonPointer(const std::wstring &text,
         }
         ++nonEmptyIdx;
       }
-      lineStart = (lineEnd < docEnd) ? (lineEnd + 1) : docEnd;
+      if (lineEnd < docEnd) {
+        if (*lineEnd == L'\r' && lineEnd + 1 < docEnd && lineEnd[1] == L'\n') {
+          lineStart = lineEnd + 2;
+        } else {
+          lineStart = lineEnd + 1;
+        }
+      } else {
+        lineStart = docEnd;
+      }
     }
 
     if (!foundLine)
@@ -323,6 +330,9 @@ SourceSpan LocateJsonPointer(const std::wstring &text,
       const std::wstring targetKey = utf8_to_utf16(segUtf8);
       ++p; // Enter object
       bool matched = false;
+      const wchar_t *lastMatchStart = nullptr;
+      const wchar_t *lastMatchEnd = nullptr;
+      const wchar_t *lastValueStart = nullptr;
 
       while (p < end) {
         SkipTrivia(p, end);
@@ -347,15 +357,13 @@ SourceSpan LocateJsonPointer(const std::wstring &text,
         ++p; // Skip ':'
 
         if (key == targetKey) {
-          if (isLast) {
-            return {static_cast<size_t>(keyStart - docStart),
-                    static_cast<size_t>(keyEnd - docStart), true};
-          }
           matched = true;
-          break; // Value starts after ':'
+          lastMatchStart = keyStart;
+          lastMatchEnd = keyEnd;
+          lastValueStart = p;
         }
 
-        // Skip non-matching property value at this level only
+        // Skip value and continue scanning so duplicate keys match the last definition (aligned with DOM)
         SkipValue(p, end);
         SkipTrivia(p, end);
         if (p < end && *p == L',') {
@@ -367,6 +375,11 @@ SourceSpan LocateJsonPointer(const std::wstring &text,
 
       if (!matched)
         return {};
+      if (isLast) {
+        return {static_cast<size_t>(lastMatchStart - docStart),
+                static_cast<size_t>(lastMatchEnd - docStart), true};
+      }
+      p = lastValueStart;
     } else if (*p == L'[') {
       size_t targetIdx = 0;
       if (!TryParseIndex(segUtf8, targetIdx))
