@@ -73,7 +73,9 @@ class JsonTreeArena {
 public:
   void Clear() noexcept;
 
-  bool Parse(std::string_view rawUtf8, bool allowJson5, std::string &outError);
+  bool Parse(std::string_view rawUtf8, bool allowJson5, std::string &outError,
+             const std::atomic<uint64_t> *cancelGen = nullptr,
+             uint64_t expectedGen = 0);
 
   bool IsValid() const noexcept { return valid_; }
   bool IsJsonLines() const noexcept { return is_json_lines_; }

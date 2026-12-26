@@ -130,27 +130,61 @@ private:
   bool m_bOptionsLoaded = false;
   bool m_frameCounted = false;
 
+  struct TreeBucketInfo {
+    uint32_t parentNodeIdx = kInvalidNodeIndex;
+    uint32_t firstChildIdx = kInvalidNodeIndex;
+    uint32_t lastChildIdx = kInvalidNodeIndex;
+    uint32_t count = 0;
+    HTREEITEM hItem = nullptr;
+  };
+
   PluginOptions m_options;
   std::shared_ptr<const JsonTreeArena> m_treeArena;
   std::vector<HTREEITEM> m_nodeToTreeItem;
+  std::vector<TreeBucketInfo> m_treeBuckets;
+  bool m_pendingCloseIfNonJson = false;
 
   // Search state (node indices into m_treeArena)
   std::wstring m_lastSearchQuery;
   std::vector<uint32_t> m_searchResults;
   size_t m_searchIndex = 0;
 
-  struct AsyncSearchState {
-    std::atomic<uint64_t> generation{0};
+  struct BgWorkerState {
+    std::atomic<uint64_t> parseGen{0};
+    std::atomic<uint64_t> searchGen{0};
     std::mutex mtx;
     std::condition_variable cv;
     bool stop = false;
+    HWND notifyHwnd = nullptr;
+
+    // Parse job (higher priority)
+    bool hasPendingParse = false;
+    uint64_t pendingParseGen = 0;
+    std::wstring pendingFilePath;
+    std::wstring pendingDocTextW;
+    bool pendingStripBom = false;
+    bool pendingAllowJson5 = true;
+    bool pendingIsAutoSync = false;
+    bool pendingCloseIfNonJson = false;
+    bool pendingHasSearchQuery = false;
+
+    bool hasParseResult = false;
+    uint64_t parseResultGen = 0;
+    bool parseIsEmpty = false;
+    bool parseOk = false;
+    std::shared_ptr<const JsonTreeArena> parseArena;
+    std::wstring parseError;
+    bool parseIsAutoSync = false;
+    bool parseCloseIfNonJson = false;
+    bool parseHasSearchQuery = false;
+
+    // Search job
     bool hasPendingJob = false;
     uint64_t pendingGen = 0;
     std::shared_ptr<const JsonTreeArena> pendingArena;
     std::string pendingQueryUtf8;
     std::wstring pendingQueryW;
     bool pendingNavigate = false;
-    HWND notifyHwnd = nullptr;
 
     bool hasResult = false;
     uint64_t resultGen = 0;
@@ -158,8 +192,8 @@ private:
     std::vector<uint32_t> resultIndices;
     bool resultNavigate = false;
   };
-  std::shared_ptr<AsyncSearchState> m_searchState;
-  std::thread m_searchWorker;
+  std::shared_ptr<BgWorkerState> m_bgState;
+  std::thread m_bgWorker;
 
   // DPI, Theme & cached GDI resources
   UINT m_nDpi = 96;
@@ -177,11 +211,19 @@ private:
 
   int ScaleDpi(int px) const noexcept { return MulDiv(px, (int)m_nDpi, 96); }
   HWND GetHostHwnd() const noexcept;
-  void EnsureSearchWorkerStarted();
-  void StopSearchWorker() noexcept;
+  void EnsureBgWorkerStarted();
+  void StopBgWorker() noexcept;
+  void CancelAsyncParse() noexcept;
   void CancelAsyncSearch() noexcept;
+  void ApplyParseResult(bool isEmpty, bool parseOk,
+                        std::shared_ptr<const JsonTreeArena> arena,
+                        const std::wstring &errW, bool isAutoSync,
+                        bool closeIfNonJson, bool hasSearchQuery);
   void ApplySearchResults(uint64_t gen, const std::wstring &query,
                           std::vector<uint32_t> &&results, bool navigate);
+  void ExpandTreeNodeChildren(HWND hTree, HTREEITEM hItem, uint32_t nodeIdx);
+  void ExpandTreeBucket(HWND hTree, HTREEITEM hBucket, uint32_t bucketIdx);
+  void CloseTreeView(HWND hwndView);
   void UpdateSearchNavButtons() noexcept;
   void ResetCustomBarState() noexcept;
   void ReleaseFrameResources() noexcept;

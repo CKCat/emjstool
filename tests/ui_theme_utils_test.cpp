@@ -423,4 +423,53 @@ TEST(TreeAutoSyncPolicyTest, DefersAutoSyncOnlyForLargeOrOversizedDocs) {
   EXPECT_FALSE(UiTheme::ShouldDeferAutoSync(true, false, 1024, kMax));
 }
 
+TEST(TreeAutoSyncPolicyTest, DocCloseSchedulesMaybeClose) {
+  EXPECT_EQ(UiTheme::DecideTreeEventAction(false, true, false, false, false, false),
+            UiTheme::TreeAutoSyncAction::kIgnore);
+  EXPECT_EQ(UiTheme::DecideTreeEventAction(true, true, false, false, false, false),
+            UiTheme::TreeAutoSyncAction::kScheduleSyncAndMaybeClose);
+  EXPECT_EQ(UiTheme::DecideTreeEventAction(true, true, true, true, true, true),
+            UiTheme::TreeAutoSyncAction::kScheduleSyncAndMaybeClose);
+  EXPECT_EQ(UiTheme::DecideTreeEventAction(true, false, true, false, false, false),
+            UiTheme::TreeAutoSyncAction::kScheduleSync);
+}
+
+TEST(TreeAutoSyncPolicyTest, IsJsonFileExtensionRecognizesCommonJsonExtensions) {
+  EXPECT_TRUE(UiTheme::IsJsonFileExtension(L"C:\\data\\a.json"));
+  EXPECT_TRUE(UiTheme::IsJsonFileExtension(L"C:\\data\\A.JSON"));
+  EXPECT_TRUE(UiTheme::IsJsonFileExtension(L"a.json5"));
+  EXPECT_TRUE(UiTheme::IsJsonFileExtension(L"a.jsonl"));
+  EXPECT_TRUE(UiTheme::IsJsonFileExtension(L"a.ndjson"));
+  EXPECT_TRUE(UiTheme::IsJsonFileExtension(L"a.geojson"));
+  EXPECT_TRUE(UiTheme::IsJsonFileExtension(L"a.jsonc"));
+  EXPECT_FALSE(UiTheme::IsJsonFileExtension(L""));
+  EXPECT_FALSE(UiTheme::IsJsonFileExtension(L"noext"));
+  EXPECT_FALSE(UiTheme::IsJsonFileExtension(L"a.txt"));
+  EXPECT_FALSE(UiTheme::IsJsonFileExtension(L"a.json.bak"));
+  EXPECT_FALSE(UiTheme::IsJsonFileExtension(L"dir.json\\readme"));
+}
+
+TEST(TreeAutoSyncPolicyTest, ShouldCloseTreeAfterDocCloseMatchesSmartPolicy) {
+  // Not triggered by doc close -> never auto-close
+  EXPECT_FALSE(UiTheme::ShouldCloseTreeAfterDocClose(false, true, false, false, false));
+  EXPECT_FALSE(UiTheme::ShouldCloseTreeAfterDocClose(false, false, false, false, false));
+  // Triggered by doc close: empty or invalid non-JSON -> close
+  EXPECT_TRUE(UiTheme::ShouldCloseTreeAfterDocClose(true, true, false, false, false));
+  EXPECT_TRUE(UiTheme::ShouldCloseTreeAfterDocClose(true, false, false, false, false));
+  EXPECT_TRUE(UiTheme::ShouldCloseTreeAfterDocClose(true, false, false, false, true));
+  // Triggered by doc close: valid JSON -> keep open
+  EXPECT_FALSE(UiTheme::ShouldCloseTreeAfterDocClose(true, false, true, false, false));
+  // Triggered by doc close: deferred large doc -> keep only if .json* ext
+  EXPECT_TRUE(UiTheme::ShouldCloseTreeAfterDocClose(true, false, false, true, false));
+  EXPECT_FALSE(UiTheme::ShouldCloseTreeAfterDocClose(true, false, false, true, true));
+}
+
+TEST(TreeAutoSyncPolicyTest, ComputeTreeChunkCountHandlesBoundaries) {
+  EXPECT_EQ(UiTheme::ComputeTreeChunkCount(0, 1000, 500), 0u);
+  EXPECT_EQ(UiTheme::ComputeTreeChunkCount(1000, 1000, 500), 0u);
+  EXPECT_EQ(UiTheme::ComputeTreeChunkCount(1001, 1000, 500), 3u);
+  EXPECT_EQ(UiTheme::ComputeTreeChunkCount(10000, 1000, 500), 20u);
+  EXPECT_EQ(UiTheme::ComputeTreeChunkCount(10000, 1000, 0), 0u);
+}
+
 }  // namespace

@@ -30,7 +30,13 @@ constexpr UINT kLargeTreeSearchDebounceMs = 250;
 constexpr UINT_PTR kDocSyncTimerId = 2;
 constexpr UINT kDocSyncDebounceMs = 80;
 constexpr UINT WM_APP_SEARCH_DONE = WM_APP + 101;
+constexpr UINT WM_APP_PARSE_DONE = WM_APP + 102;
 constexpr size_t kAsyncSearchNodeThreshold = 2000;
+constexpr uint64_t kMaxDiskFastReadBytes = 128ull * 1024ull * 1024ull;
+constexpr uint64_t kAsyncParseByteThreshold = 128ull * 1024ull;
+constexpr size_t kAsyncParseCharThreshold = 128u * 1024u;
+constexpr uint32_t kTreeChunkThreshold = 1000;
+constexpr uint32_t kTreeChunkSize = 500;
 constexpr size_t kMaxExpandAllBudget = 5000;
 constexpr size_t kMaxAutoSyncDocChars = 4u * 1024u * 1024u; // 8 MB UTF-16
 constexpr size_t kMaxFallbackLocateChars = 4u * 1024u * 1024u; // 8 MB UTF-16
@@ -147,15 +153,15 @@ std::wstring ReadDocumentTextW(HWND hwndView, size_t maxChars = 0,
 
   std::wstring out;
   out.reserve((std::min<size_t>)(lineCount * 64, 8u * 1024u * 1024u));
-  std::vector<wchar_t> lineBuf;
+  std::vector<wchar_t> lineBuf(4096);
 
   GET_LINE_INFO gli{};
   gli.flags = FLAG_LOGICAL | FLAG_WITH_CRLF;
 
   for (UINT_PTR y = 0; y < lineCount; ++y) {
     gli.yLine = y;
-    gli.cch = 0;
-    const UINT_PTR req = Editor_GetLineW(hwndView, &gli, nullptr);
+    gli.cch = lineBuf.size();
+    UINT_PTR req = Editor_GetLineW(hwndView, &gli, lineBuf.data());
     if (req <= 1)
       continue;
     if (maxChars > 0 &&
@@ -164,16 +170,128 @@ std::wstring ReadDocumentTextW(HWND hwndView, size_t maxChars = 0,
         *exceededLimit = true;
       return {};
     }
-    if (lineBuf.size() < req)
+    if (req > lineBuf.size()) {
       lineBuf.resize(req);
-    gli.cch = req;
-    const UINT_PTR got = Editor_GetLineW(hwndView, &gli, lineBuf.data());
-    if (got > 1) {
-      const UINT_PTR copyLen = (std::min)(got, req) - 1;
-      out.append(lineBuf.data(), copyLen);
+      gli.cch = req;
+      req = Editor_GetLineW(hwndView, &gli, lineBuf.data());
+      if (req <= 1)
+        continue;
     }
+    const UINT_PTR copyLen = (std::min)(req, lineBuf.size()) - 1;
+    out.append(lineBuf.data(), copyLen);
   }
   return out;
+}
+
+std::wstring TryGetDocumentFilePath(HWND hwndView) {
+  if (hwndView == nullptr || !IsWindow(hwndView))
+    return {};
+  std::vector<wchar_t> buf(4096, L'\0');
+  STRING_BUF sb{};
+  sb.pBuf = buf.data();
+  sb.cchBuf = static_cast<UINT>(buf.size());
+  Editor_Info(hwndView, EI_GET_FILE_NAME_EX, reinterpret_cast<LPARAM>(&sb));
+  if (buf[0] != L'\0') {
+    return std::wstring(buf.data());
+  }
+  wchar_t shortBuf[MAX_PATH]{};
+  Editor_Info(hwndView, EI_GET_FILE_NAMEW, reinterpret_cast<LPARAM>(shortBuf));
+  if (shortBuf[0] != L'\0') {
+    return std::wstring(shortBuf);
+  }
+  return {};
+}
+
+bool TryQueryFileSize(const std::wstring &path, uint64_t &outSize) noexcept {
+  outSize = 0;
+  if (path.empty())
+    return false;
+  WIN32_FILE_ATTRIBUTE_DATA fad{};
+  if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) {
+    return false;
+  }
+  if ((fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+    return false;
+  }
+  ULARGE_INTEGER li{};
+  li.LowPart = fad.nFileSizeLow;
+  li.HighPart = fad.nFileSizeHigh;
+  outSize = li.QuadPart;
+  return true;
+}
+
+bool ReadUtf8FileDirect(const std::wstring &path, bool stripBom,
+                        std::string &outUtf8,
+                        const std::atomic<uint64_t> *cancelGen,
+                        uint64_t expectedGen) {
+  outUtf8.clear();
+  if (path.empty())
+    return false;
+  if (cancelGen != nullptr &&
+      cancelGen->load(std::memory_order_acquire) != expectedGen) {
+    return false;
+  }
+
+  HANDLE hFile = CreateFileW(
+      path.c_str(), GENERIC_READ,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+  if (hFile == INVALID_HANDLE_VALUE) {
+    return false;
+  }
+
+  LARGE_INTEGER liSize{};
+  if (!GetFileSizeEx(hFile, &liSize) || liSize.QuadPart < 0 ||
+      static_cast<uint64_t>(liSize.QuadPart) > kMaxDiskFastReadBytes) {
+    CloseHandle(hFile);
+    return false;
+  }
+
+  const size_t totalBytes = static_cast<size_t>(liSize.QuadPart);
+  outUtf8.resize(totalBytes);
+  size_t offset = 0;
+  constexpr DWORD kChunk = 1024u * 1024u;
+  bool ok = true;
+  while (offset < totalBytes) {
+    if (cancelGen != nullptr &&
+        cancelGen->load(std::memory_order_acquire) != expectedGen) {
+      ok = false;
+      break;
+    }
+    const DWORD toRead =
+        static_cast<DWORD>((std::min<size_t>)(totalBytes - offset, kChunk));
+    DWORD readBytes = 0;
+    if (!ReadFile(hFile, &outUtf8[offset], toRead, &readBytes, nullptr) ||
+        readBytes == 0) {
+      ok = false;
+      break;
+    }
+    offset += readBytes;
+  }
+  CloseHandle(hFile);
+
+  if (!ok) {
+    outUtf8.clear();
+    return false;
+  }
+  outUtf8.resize(offset);
+  if (stripBom && outUtf8.size() >= 3 &&
+      static_cast<unsigned char>(outUtf8[0]) == 0xEF &&
+      static_cast<unsigned char>(outUtf8[1]) == 0xBB &&
+      static_cast<unsigned char>(outUtf8[2]) == 0xBF) {
+    outUtf8.erase(0, 3);
+  }
+  return true;
+}
+
+bool IsWhitespaceOnlyUtf8(std::string_view s) noexcept {
+  for (unsigned char c : s) {
+    if (c != ' ' && c != '\t' && c != '\r' && c != '\n' && c != '\v' &&
+        c != '\f') {
+      return false;
+    }
+  }
+  return true;
 }
 
 void CopyTextToClipboard(HWND hwndOwner, const std::wstring &text) {
@@ -328,61 +446,157 @@ HWND MyCFrame::GetHostHwnd() const noexcept {
 constexpr UINT_PTR kSearchSubclassId = 1;
 constexpr wchar_t kSearchCueText[] = L"Search keys or values...";
 
-void MyCFrame::EnsureSearchWorkerStarted() {
-  if (!m_searchState) {
-    m_searchState = std::make_shared<AsyncSearchState>();
+void MyCFrame::EnsureBgWorkerStarted() {
+  if (!m_bgState) {
+    m_bgState = std::make_shared<BgWorkerState>();
   }
-  if (m_searchWorker.joinable()) {
+  if (m_bgWorker.joinable()) {
     return;
   }
-  std::shared_ptr<AsyncSearchState> state = m_searchState;
-  m_searchWorker = std::thread([state]() {
+  std::shared_ptr<BgWorkerState> state = m_bgState;
+  m_bgWorker = std::thread([state]() {
     for (;;) {
-      uint64_t gen = 0;
+      bool isParseJob = false;
+      HWND hwnd = nullptr;
+
+      // Parse fields
+      uint64_t parseGen = 0;
+      std::wstring filePath;
+      std::wstring docTextW;
+      bool stripBom = false;
+      bool allowJson5 = true;
+      bool isAutoSync = false;
+      bool closeIfNonJson = false;
+      bool hasSearchQuery = false;
+
+      // Search fields
+      uint64_t searchGen = 0;
       std::shared_ptr<const JsonTreeArena> arena;
       std::string queryUtf8;
       std::wstring queryW;
       bool navigate = false;
-      HWND hwnd = nullptr;
 
       {
         std::unique_lock<std::mutex> lock(state->mtx);
         state->cv.wait(lock, [&]() {
-          return state->stop || state->hasPendingJob;
+          return state->stop || state->hasPendingParse || state->hasPendingJob;
         });
         if (state->stop) {
           return;
         }
-        gen = state->pendingGen;
-        arena = std::move(state->pendingArena);
-        queryUtf8 = std::move(state->pendingQueryUtf8);
-        queryW = std::move(state->pendingQueryW);
-        navigate = state->pendingNavigate;
         hwnd = state->notifyHwnd;
-        state->hasPendingJob = false;
+        if (state->hasPendingParse) {
+          isParseJob = true;
+          parseGen = state->pendingParseGen;
+          filePath = std::move(state->pendingFilePath);
+          docTextW = std::move(state->pendingDocTextW);
+          stripBom = state->pendingStripBom;
+          allowJson5 = state->pendingAllowJson5;
+          isAutoSync = state->pendingIsAutoSync;
+          closeIfNonJson = state->pendingCloseIfNonJson;
+          hasSearchQuery = state->pendingHasSearchQuery;
+          state->hasPendingParse = false;
+        } else {
+          searchGen = state->pendingGen;
+          arena = std::move(state->pendingArena);
+          queryUtf8 = std::move(state->pendingQueryUtf8);
+          queryW = std::move(state->pendingQueryW);
+          navigate = state->pendingNavigate;
+          state->hasPendingJob = false;
+        }
       }
 
-      if (!arena || hwnd == nullptr ||
-          state->generation.load(std::memory_order_acquire) != gen) {
+      if (hwnd == nullptr) {
+        continue;
+      }
+
+      if (isParseJob) {
+        if (state->parseGen.load(std::memory_order_acquire) != parseGen) {
+          continue;
+        }
+        std::string utf8;
+        bool readOk = true;
+        std::wstring errW;
+        if (!filePath.empty()) {
+          readOk = ReadUtf8FileDirect(filePath, stripBom, utf8,
+                                      &state->parseGen, parseGen);
+          if (!readOk) {
+            errW = L"Failed to read file from disk.";
+          }
+        } else {
+          readOk = TryUtf16ToUtf8(docTextW, utf8);
+          docTextW.clear();
+          docTextW.shrink_to_fit();
+          if (!readOk) {
+            errW = L"Document too large or encoding conversion failed.";
+          }
+        }
+        if (state->parseGen.load(std::memory_order_acquire) != parseGen) {
+          continue;
+        }
+
+        bool isEmpty = false;
+        bool parseOk = false;
+        std::shared_ptr<JsonTreeArena> parsedArena;
+        if (readOk) {
+          if (IsWhitespaceOnlyUtf8(utf8)) {
+            isEmpty = true;
+          } else {
+            parsedArena = std::make_shared<JsonTreeArena>();
+            std::string errUtf8;
+            parseOk = parsedArena->Parse(utf8, allowJson5, errUtf8,
+                                         &state->parseGen, parseGen);
+            if (!parseOk) {
+              parsedArena.reset();
+              errW = utf8_to_utf16(errUtf8);
+            }
+          }
+        }
+        if (state->parseGen.load(std::memory_order_acquire) != parseGen) {
+          continue;
+        }
+
+        {
+          std::lock_guard<std::mutex> lock(state->mtx);
+          if (state->stop || state->notifyHwnd != hwnd ||
+              state->parseGen.load(std::memory_order_acquire) != parseGen) {
+            continue;
+          }
+          state->hasParseResult = true;
+          state->parseResultGen = parseGen;
+          state->parseIsEmpty = isEmpty;
+          state->parseOk = parseOk;
+          state->parseArena = std::move(parsedArena);
+          state->parseError = std::move(errW);
+          state->parseIsAutoSync = isAutoSync;
+          state->parseCloseIfNonJson = closeIfNonJson;
+          state->parseHasSearchQuery = hasSearchQuery;
+          PostMessageW(hwnd, WM_APP_PARSE_DONE, 0, 0);
+        }
+        continue;
+      }
+
+      if (!arena ||
+          state->searchGen.load(std::memory_order_acquire) != searchGen) {
         continue;
       }
 
       std::vector<uint32_t> hits;
       const bool completed =
-          arena->SearchNodes(queryUtf8, hits, &state->generation, gen);
+          arena->SearchNodes(queryUtf8, hits, &state->searchGen, searchGen);
       if (!completed ||
-          state->generation.load(std::memory_order_acquire) != gen) {
+          state->searchGen.load(std::memory_order_acquire) != searchGen) {
         continue;
       }
 
       {
         std::lock_guard<std::mutex> lock(state->mtx);
         if (state->stop || state->notifyHwnd != hwnd ||
-            state->generation.load(std::memory_order_acquire) != gen) {
+            state->searchGen.load(std::memory_order_acquire) != searchGen) {
           continue;
         }
         state->hasResult = true;
-        state->resultGen = gen;
+        state->resultGen = searchGen;
         state->resultQueryW = std::move(queryW);
         state->resultIndices = std::move(hits);
         state->resultNavigate = navigate;
@@ -392,41 +606,149 @@ void MyCFrame::EnsureSearchWorkerStarted() {
   });
 }
 
-void MyCFrame::CancelAsyncSearch() noexcept {
-  if (!m_searchState) {
+void MyCFrame::CancelAsyncParse() noexcept {
+  if (!m_bgState) {
     return;
   }
-  m_searchState->generation.fetch_add(1, std::memory_order_acq_rel);
-  std::lock_guard<std::mutex> lock(m_searchState->mtx);
-  m_searchState->hasPendingJob = false;
-  m_searchState->pendingArena.reset();
-  m_searchState->pendingQueryUtf8.clear();
-  m_searchState->pendingQueryW.clear();
-  m_searchState->hasResult = false;
-  m_searchState->resultIndices.clear();
-  m_searchState->resultQueryW.clear();
+  m_bgState->parseGen.fetch_add(1, std::memory_order_acq_rel);
+  std::lock_guard<std::mutex> lock(m_bgState->mtx);
+  m_bgState->hasPendingParse = false;
+  m_bgState->pendingFilePath.clear();
+  m_bgState->pendingDocTextW.clear();
+  m_bgState->hasParseResult = false;
+  m_bgState->parseArena.reset();
+  m_bgState->parseError.clear();
 }
 
-void MyCFrame::StopSearchWorker() noexcept {
-  if (m_searchState) {
-    m_searchState->generation.fetch_add(1, std::memory_order_acq_rel);
-    {
-      std::lock_guard<std::mutex> lock(m_searchState->mtx);
-      m_searchState->stop = true;
-      m_searchState->hasPendingJob = false;
-      m_searchState->pendingArena.reset();
-      m_searchState->notifyHwnd = nullptr;
-      m_searchState->hasResult = false;
-    }
-    m_searchState->cv.notify_all();
+void MyCFrame::CancelAsyncSearch() noexcept {
+  if (!m_bgState) {
+    return;
   }
-  if (m_searchWorker.joinable()) {
+  m_bgState->searchGen.fetch_add(1, std::memory_order_acq_rel);
+  std::lock_guard<std::mutex> lock(m_bgState->mtx);
+  m_bgState->hasPendingJob = false;
+  m_bgState->pendingArena.reset();
+  m_bgState->pendingQueryUtf8.clear();
+  m_bgState->pendingQueryW.clear();
+  m_bgState->hasResult = false;
+  m_bgState->resultIndices.clear();
+  m_bgState->resultQueryW.clear();
+}
+
+void MyCFrame::StopBgWorker() noexcept {
+  if (m_bgState) {
+    m_bgState->parseGen.fetch_add(1, std::memory_order_acq_rel);
+    m_bgState->searchGen.fetch_add(1, std::memory_order_acq_rel);
+    {
+      std::lock_guard<std::mutex> lock(m_bgState->mtx);
+      m_bgState->stop = true;
+      m_bgState->hasPendingParse = false;
+      m_bgState->pendingFilePath.clear();
+      m_bgState->pendingDocTextW.clear();
+      m_bgState->hasParseResult = false;
+      m_bgState->parseArena.reset();
+      m_bgState->hasPendingJob = false;
+      m_bgState->pendingArena.reset();
+      m_bgState->notifyHwnd = nullptr;
+      m_bgState->hasResult = false;
+    }
+    m_bgState->cv.notify_all();
+  }
+  if (m_bgWorker.joinable()) {
     try {
-      m_searchWorker.join();
+      m_bgWorker.join();
     } catch (...) {
     }
   }
-  m_searchState.reset();
+  m_bgState.reset();
+}
+
+void MyCFrame::ExpandTreeNodeChildren(HWND hTree, HTREEITEM hItem,
+                                      uint32_t nodeIdx) {
+  if (m_treeArena == nullptr || !m_treeArena->IsValid() ||
+      nodeIdx >= m_treeArena->NodeCount()) {
+    return;
+  }
+  const JsonTreeNode &node = m_treeArena->Node(nodeIdx);
+  if (node.childCount == 0) {
+    return;
+  }
+
+  const uint32_t chunkCount = UiTheme::ComputeTreeChunkCount(
+      node.childCount, kTreeChunkThreshold, kTreeChunkSize);
+  RedrawGuard guard(hTree, nullptr);
+  if (chunkCount == 0) {
+    uint32_t ch = node.firstChild;
+    while (ch != kInvalidNodeIndex) {
+      InsertJsonNode(hTree, hItem, *m_treeArena, ch, &m_nodeToTreeItem);
+      ch = m_treeArena->Node(ch).nextSibling;
+    }
+    return;
+  }
+
+  uint32_t ch = node.firstChild;
+  uint32_t startOrd = 0;
+  while (ch != kInvalidNodeIndex && startOrd < node.childCount) {
+    const uint32_t bucketFirst = ch;
+    uint32_t bucketLast = ch;
+    uint32_t cnt = 0;
+    while (ch != kInvalidNodeIndex && cnt < kTreeChunkSize) {
+      bucketLast = ch;
+      ch = m_treeArena->Node(ch).nextSibling;
+      ++cnt;
+    }
+    const uint32_t endOrd = startOrd + cnt - 1;
+    wchar_t label[64];
+    StringCchPrintfW(label, _countof(label),
+                     (node.kind == JsonNodeKind::kArray) ? L"[%u .. %u]"
+                                                         : L"Items %u .. %u",
+                     startOrd, endOrd);
+
+    const uint32_t bucketIdx = static_cast<uint32_t>(m_treeBuckets.size());
+    TVINSERTSTRUCTW tvis{};
+    tvis.hParent = hItem;
+    tvis.hInsertAfter = TVI_LAST;
+    tvis.item.mask = TVIF_TEXT | TVIF_PARAM | TVIF_CHILDREN;
+    // Negative lParam encodes chunk bucket index: bucketIdx = (-lParam) - 1.
+    tvis.item.lParam = -static_cast<LPARAM>(bucketIdx + 1);
+    tvis.item.pszText = label;
+    tvis.item.cChildren = 1;
+    HTREEITEM hBucket = TreeView_InsertItem(hTree, &tvis);
+    m_treeBuckets.push_back(
+        {nodeIdx, bucketFirst, bucketLast, cnt, hBucket});
+    startOrd += cnt;
+  }
+}
+
+void MyCFrame::ExpandTreeBucket(HWND hTree, HTREEITEM hBucket,
+                                uint32_t bucketIdx) {
+  if (m_treeArena == nullptr || !m_treeArena->IsValid() ||
+      bucketIdx >= m_treeBuckets.size()) {
+    return;
+  }
+  const TreeBucketInfo &b = m_treeBuckets[bucketIdx];
+  RedrawGuard guard(hTree, nullptr);
+  uint32_t ch = b.firstChildIdx;
+  uint32_t left = b.count;
+  while (ch != kInvalidNodeIndex && left > 0) {
+    InsertJsonNode(hTree, hBucket, *m_treeArena, ch, &m_nodeToTreeItem);
+    ch = m_treeArena->Node(ch).nextSibling;
+    --left;
+  }
+}
+
+void MyCFrame::CloseTreeView(HWND hwndView) {
+  CancelAsyncParse();
+  CancelAsyncSearch();
+  m_pendingCloseIfNonJson = false;
+  if (m_hCustomBar != nullptr && IsWindow(m_hCustomBar) && m_nBarID > 0) {
+    HWND target = (hwndView != nullptr && IsWindow(hwndView)) ? hwndView
+                                                              : GetHostHwnd();
+    if (target != nullptr && IsWindow(target)) {
+      Editor_CustomBarClose(target, m_nBarID);
+    }
+  }
+  ResetCustomBarState();
 }
 
 void MyCFrame::UpdateSearchNavButtons() noexcept {
@@ -462,11 +784,109 @@ void MyCFrame::ApplySearchResults(uint64_t gen, const std::wstring &query,
   }
 }
 
+void MyCFrame::ApplyParseResult(bool isEmpty, bool parseOk,
+                                std::shared_ptr<const JsonTreeArena> arena,
+                                const std::wstring &errW, bool isAutoSync,
+                                bool closeIfNonJson, bool hasSearchQuery) {
+  if (UiTheme::ShouldCloseTreeAfterDocClose(closeIfNonJson, isEmpty, parseOk,
+                                            false, false)) {
+    CloseTreeView(m_hWndLastView);
+    return;
+  }
+  if (m_hTreeView == nullptr || !IsWindow(m_hTreeView)) {
+    return;
+  }
+
+  m_hasValidDoc = false;
+  m_docOutdated = false;
+  m_lastParseError.clear();
+  m_treeArena.reset();
+  m_nodeToTreeItem.clear();
+  m_treeBuckets.clear();
+
+  {
+    RedrawGuard guard(m_hTreeView, &m_bUpdating);
+    TreeView_DeleteAllItems(m_hTreeView);
+
+    if (isEmpty) {
+      TVINSERTSTRUCTW tvis{};
+      tvis.hParent = TVI_ROOT;
+      tvis.hInsertAfter = TVI_LAST;
+      tvis.item.mask = TVIF_TEXT;
+      tvis.item.pszText = const_cast<LPWSTR>(
+          L"(Empty document - open or paste JSON, then click Refresh)");
+      TreeView_InsertItem(m_hTreeView, &tvis);
+    } else if (parseOk && arena != nullptr && arena->IsValid()) {
+      m_hasValidDoc = true;
+      m_treeArena = std::move(arena);
+      m_nodeToTreeItem.assign(m_treeArena->NodeCount(), nullptr);
+      InsertJsonNode(m_hTreeView, TVI_ROOT, *m_treeArena, 0, &m_nodeToTreeItem);
+      HTREEITEM hRoot = TreeView_GetRoot(m_hTreeView);
+      if (hRoot != nullptr) {
+        TreeView_Expand(m_hTreeView, hRoot, TVE_EXPAND);
+      }
+    } else {
+      m_lastParseError = errW;
+      std::string errUtf8;
+      if (!TryUtf16ToUtf8(errW, errUtf8)) {
+        errUtf8 = "JSON Parse Error";
+      }
+      const UiTheme::ParsedErrorView pev =
+          UiTheme::FormatJsonParseError(errUtf8);
+      const std::wstring wHead = utf8_to_utf16(pev.headline);
+
+      TVINSERTSTRUCTW tvis{};
+      tvis.hParent = TVI_ROOT;
+      tvis.hInsertAfter = TVI_LAST;
+      tvis.item.mask = TVIF_TEXT;
+      tvis.item.pszText = const_cast<LPWSTR>(wHead.c_str());
+      HTREEITEM hRoot = TreeView_InsertItem(m_hTreeView, &tvis);
+
+      if (hRoot != nullptr) {
+        for (const std::string &line : pev.detailLines) {
+          std::wstring wLine = utf8_to_utf16(line);
+          TVINSERTSTRUCTW child{};
+          child.hParent = hRoot;
+          child.hInsertAfter = TVI_LAST;
+          child.item.mask = TVIF_TEXT;
+          child.item.pszText = const_cast<LPWSTR>(wLine.c_str());
+          TreeView_InsertItem(m_hTreeView, &child);
+        }
+        std::wstring wHint = utf8_to_utf16(pev.hint);
+        TVINSERTSTRUCTW hintItem{};
+        hintItem.hParent = hRoot;
+        hintItem.hInsertAfter = TVI_LAST;
+        hintItem.item.mask = TVIF_TEXT;
+        hintItem.item.pszText = const_cast<LPWSTR>(wHint.c_str());
+        TreeView_InsertItem(m_hTreeView, &hintItem);
+        TreeView_Expand(m_hTreeView, hRoot, TVE_EXPAND);
+      }
+
+      if (!isAutoSync && m_hWndLastView != nullptr &&
+          IsWindow(m_hWndLastView)) {
+        std::wstring statusErr = L"JSON Parse Error: " + wHead;
+        Editor_SetStatusW(m_hWndLastView, statusErr.c_str());
+      }
+    }
+  }
+
+  if (hasSearchQuery) {
+    if (m_hasValidDoc) {
+      ExecuteSearch(true, false, false);
+    } else {
+      SetSearchStatusText(L"0 / 0");
+    }
+  } else {
+    SetSearchStatusText(L"");
+  }
+}
+
 void MyCFrame::ResetCustomBarState() noexcept {
+  CancelAsyncParse();
   CancelAsyncSearch();
-  if (m_searchState) {
-    std::lock_guard<std::mutex> lock(m_searchState->mtx);
-    m_searchState->notifyHwnd = nullptr;
+  if (m_bgState) {
+    std::lock_guard<std::mutex> lock(m_bgState->mtx);
+    m_bgState->notifyHwnd = nullptr;
   }
   m_hCustomBar = nullptr;
   m_hTreeView = nullptr;
@@ -479,16 +899,21 @@ void MyCFrame::ResetCustomBarState() noexcept {
   m_nBarID = 0;
   m_docOutdated = false;
   m_pendingDocSync = false;
+  m_pendingCloseIfNonJson = false;
   m_lastParseError.clear();
   m_nodeToTreeItem.clear();
   m_nodeToTreeItem.shrink_to_fit();
+  m_treeBuckets.clear();
+  m_treeBuckets.shrink_to_fit();
 }
 
 void MyCFrame::ReleaseFrameResources() noexcept {
-  StopSearchWorker();
+  StopBgWorker();
   m_treeArena.reset();
   m_nodeToTreeItem.clear();
   m_nodeToTreeItem.shrink_to_fit();
+  m_treeBuckets.clear();
+  m_treeBuckets.shrink_to_fit();
   m_searchResults.clear();
   m_searchResults.shrink_to_fit();
   m_lastSearchQuery.clear();
@@ -1283,6 +1708,7 @@ void MyCFrame::SelectNodeInTree(uint32_t targetNodeIdx, bool keepSearchFocus) {
   m_bProgrammaticSelect = true;
   HTREEITEM hItem = TreeView_GetRoot(m_hTreeView);
   for (size_t i = 1; i < chain.size() && hItem != nullptr; ++i) {
+    const uint32_t parentIdx = chain[i - 1];
     const uint32_t childIdx = chain[i];
     HTREEITEM hNext = (childIdx < m_nodeToTreeItem.size())
                           ? m_nodeToTreeItem[childIdx]
@@ -1291,6 +1717,19 @@ void MyCFrame::SelectNodeInTree(uint32_t targetNodeIdx, bool keepSearchFocus) {
       TreeView_Expand(m_hTreeView, hItem, TVE_EXPAND);
       hNext = (childIdx < m_nodeToTreeItem.size()) ? m_nodeToTreeItem[childIdx]
                                                    : nullptr;
+    }
+    if (hNext == nullptr) {
+      // Container may be chunked into lazy buckets; expand matching bucket.
+      for (const TreeBucketInfo &b : m_treeBuckets) {
+        if (b.parentNodeIdx == parentIdx && b.firstChildIdx <= childIdx &&
+            childIdx <= b.lastChildIdx && b.hItem != nullptr) {
+          TreeView_Expand(m_hTreeView, b.hItem, TVE_EXPAND);
+          hNext = (childIdx < m_nodeToTreeItem.size())
+                      ? m_nodeToTreeItem[childIdx]
+                      : nullptr;
+          break;
+        }
+      }
     }
     if (hNext == nullptr)
       break;
@@ -1385,21 +1824,21 @@ void MyCFrame::ExecuteSearch(bool forceRefresh, bool backwards, bool navigate) {
   }
 
   // Large tree: dispatch to persistent background worker with cancellation token.
-  EnsureSearchWorkerStarted();
+  EnsureBgWorkerStarted();
   const uint64_t nextGen =
-      m_searchState->generation.fetch_add(1, std::memory_order_acq_rel) + 1;
+      m_bgState->searchGen.fetch_add(1, std::memory_order_acq_rel) + 1;
   {
-    std::lock_guard<std::mutex> lock(m_searchState->mtx);
-    m_searchState->notifyHwnd = hContainer;
-    m_searchState->pendingGen = nextGen;
-    m_searchState->pendingArena = m_treeArena;
-    m_searchState->pendingQueryUtf8 = std::move(queryUtf8);
-    m_searchState->pendingQueryW = query;
-    m_searchState->pendingNavigate = navigate;
-    m_searchState->hasPendingJob = true;
-    m_searchState->hasResult = false;
+    std::lock_guard<std::mutex> lock(m_bgState->mtx);
+    m_bgState->notifyHwnd = hContainer;
+    m_bgState->pendingGen = nextGen;
+    m_bgState->pendingArena = m_treeArena;
+    m_bgState->pendingQueryUtf8 = std::move(queryUtf8);
+    m_bgState->pendingQueryW = query;
+    m_bgState->pendingNavigate = navigate;
+    m_bgState->hasPendingJob = true;
+    m_bgState->hasResult = false;
   }
-  m_searchState->cv.notify_one();
+  m_bgState->cv.notify_one();
 
   m_lastSearchQuery = query;
   m_searchResults.clear();
@@ -1502,13 +1941,16 @@ void MyCFrame::UpdateTreeView(HWND hwndView, bool isAutoSync) {
   if (m_bUpdating)
     return;
 
+  const bool closeIfNonJson = isAutoSync && m_pendingCloseIfNonJson;
+  m_pendingCloseIfNonJson = false;
   m_pendingDocSync = false;
-  if (HWND hContainer = GetParent(m_hTreeView);
-      hContainer != nullptr && IsWindow(hContainer)) {
+  HWND hContainer = GetParent(m_hTreeView);
+  if (hContainer != nullptr && IsWindow(hContainer)) {
     KillTimer(hContainer, kDocSyncTimerId);
     KillTimer(hContainer, kSearchDebounceTimerId);
   }
 
+  CancelAsyncParse();
   CancelAsyncSearch();
   m_hWndLastView = hwndView;
   m_hasValidDoc = false;
@@ -1519,126 +1961,169 @@ void MyCFrame::UpdateTreeView(HWND hwndView, bool isAutoSync) {
   m_searchIndex = 0;
   m_treeArena.reset();
   m_nodeToTreeItem.clear();
+  m_treeBuckets.clear();
   UpdateSearchNavButtons();
 
   const bool hasSearchQuery =
       (m_hSearchBox != nullptr && IsWindow(m_hSearchBox) &&
        GetWindowTextLengthW(m_hSearchBox) > 0);
-  if (!hasSearchQuery) {
-    SetSearchStatusText(L"");
-  }
 
-  {
+  auto showPlaceholder = [&](const wchar_t *msg) {
     RedrawGuard guard(m_hTreeView, &m_bUpdating);
     TreeView_DeleteAllItems(m_hTreeView);
+    TVINSERTSTRUCTW tvis{};
+    tvis.hParent = TVI_ROOT;
+    tvis.hInsertAfter = TVI_LAST;
+    tvis.item.mask = TVIF_TEXT;
+    tvis.item.pszText = const_cast<LPWSTR>(msg);
+    TreeView_InsertItem(m_hTreeView, &tvis);
+  };
 
-    const bool isLargeDoc =
-        isAutoSync && (Editor_Info(hwndView, EI_IS_LARGE_DOC, 0) != 0);
-    bool exceededAutoSyncLimit = false;
-    std::wstring wText =
-        isLargeDoc ? std::wstring{}
-                   : ReadDocumentTextW(hwndView,
-                                       isAutoSync ? kMaxAutoSyncDocChars : 0,
-                                       &exceededAutoSyncLimit);
-
-    if (UiTheme::ShouldDeferAutoSync(
-            isAutoSync, isLargeDoc,
-            exceededAutoSyncLimit ? (kMaxAutoSyncDocChars + 1) : wText.size(),
-            kMaxAutoSyncDocChars)) {
-      TVINSERTSTRUCTW tvis{};
-      tvis.hParent = TVI_ROOT;
-      tvis.hInsertAfter = TVI_LAST;
-      tvis.item.mask = TVIF_TEXT;
-      tvis.item.pszText = const_cast<LPWSTR>(
-          L"(Large document - click Refresh to parse JSON)");
-      TreeView_InsertItem(m_hTreeView, &tvis);
-      m_docOutdated = true;
-      if (!hasSearchQuery) {
-        SetSearchStatusText(L"Outdated");
-      }
-    } else if (IsWhitespaceOnlyW(wText)) {
-      TVINSERTSTRUCTW tvis{};
-      tvis.hParent = TVI_ROOT;
-      tvis.hInsertAfter = TVI_LAST;
-      tvis.item.mask = TVIF_TEXT;
-      tvis.item.pszText = const_cast<LPWSTR>(
-          L"(Empty document - open or paste JSON, then click Refresh)");
-      TreeView_InsertItem(m_hTreeView, &tvis);
-    } else {
-      std::string utf8Text;
-      if (!TryUtf16ToUtf8(wText, utf8Text)) {
-        m_lastParseError = L"Document too large or encoding conversion failed.";
-        TVINSERTSTRUCTW tvis{};
-        tvis.hParent = TVI_ROOT;
-        tvis.hInsertAfter = TVI_LAST;
-        tvis.item.mask = TVIF_TEXT;
-        tvis.item.pszText = const_cast<LPWSTR>(m_lastParseError.c_str());
-        TreeView_InsertItem(m_hTreeView, &tvis);
-        if (!isAutoSync) {
-          Editor_SetStatusW(hwndView, m_lastParseError.c_str());
+  // Fast path: unmodified UTF-8 disk file -> direct sequential read on bg thread.
+  const bool isModified = (Editor_GetModified(hwndView) != FALSE);
+  const LRESULT encode = Editor_Info(hwndView, EI_GET_ENCODE, 0);
+  const bool hostIsLarge = (Editor_Info(hwndView, EI_IS_LARGE_DOC, 0) != 0);
+  std::wstring filePath;
+  uint64_t diskSize = 0;
+  if (!isModified && encode == CODEPAGE_UTF8) {
+    filePath = TryGetDocumentFilePath(hwndView);
+    if (!filePath.empty() && TryQueryFileSize(filePath, diskSize) &&
+        diskSize <= kMaxDiskFastReadBytes) {
+      const bool deferLarge =
+          isAutoSync &&
+          (hostIsLarge || diskSize > static_cast<uint64_t>(kMaxAutoSyncDocChars) * 2ull);
+      if (deferLarge) {
+        if (UiTheme::ShouldCloseTreeAfterDocClose(
+                closeIfNonJson, false, false, true,
+                UiTheme::IsJsonFileExtension(filePath))) {
+          CloseTreeView(hwndView);
+          return;
         }
-      } else {
-        std::string errUtf8;
+        showPlaceholder(L"(Large document - click Refresh to parse JSON)");
+        m_docOutdated = true;
+        if (!hasSearchQuery)
+          SetSearchStatusText(L"Outdated");
+        return;
+      }
+      if (diskSize == 0) {
+        ApplyParseResult(true, false, nullptr, L"", isAutoSync, closeIfNonJson,
+                         hasSearchQuery);
+        return;
+      }
+      const bool hasSig = (Editor_Info(hwndView, EI_GET_SIGNATURE, 0) != 0);
+      if (diskSize >= kAsyncParseByteThreshold && hContainer != nullptr &&
+          IsWindow(hContainer)) {
+        showPlaceholder(L"Loading JSON...");
+        SetSearchStatusText(L"Loading...");
+        EnsureBgWorkerStarted();
+        const uint64_t nextGen =
+            m_bgState->parseGen.fetch_add(1, std::memory_order_acq_rel) + 1;
+        {
+          std::lock_guard<std::mutex> lock(m_bgState->mtx);
+          m_bgState->notifyHwnd = hContainer;
+          m_bgState->pendingParseGen = nextGen;
+          m_bgState->pendingFilePath = std::move(filePath);
+          m_bgState->pendingDocTextW.clear();
+          m_bgState->pendingStripBom = hasSig;
+          m_bgState->pendingAllowJson5 = m_options.allowJson5;
+          m_bgState->pendingIsAutoSync = isAutoSync;
+          m_bgState->pendingCloseIfNonJson = closeIfNonJson;
+          m_bgState->pendingHasSearchQuery = hasSearchQuery;
+          m_bgState->hasPendingParse = true;
+          m_bgState->hasParseResult = false;
+        }
+        m_bgState->cv.notify_one();
+        return;
+      }
+      std::string utf8;
+      if (ReadUtf8FileDirect(filePath, hasSig, utf8, nullptr, 0)) {
+        if (IsWhitespaceOnlyUtf8(utf8)) {
+          ApplyParseResult(true, false, nullptr, L"", isAutoSync,
+                           closeIfNonJson, hasSearchQuery);
+          return;
+        }
         auto arena = std::make_shared<JsonTreeArena>();
-        if (arena->Parse(utf8Text, m_options.allowJson5, errUtf8)) {
-          m_hasValidDoc = true;
-          m_treeArena = std::move(arena);
-          m_nodeToTreeItem.assign(m_treeArena->NodeCount(), nullptr);
-          InsertJsonNode(m_hTreeView, TVI_ROOT, *m_treeArena, 0,
-                         &m_nodeToTreeItem);
-          HTREEITEM hRoot = TreeView_GetRoot(m_hTreeView);
-          if (hRoot != nullptr)
-            TreeView_Expand(m_hTreeView, hRoot, TVE_EXPAND);
-        } else {
-          m_lastParseError = utf8_to_utf16(errUtf8);
-          const UiTheme::ParsedErrorView pev =
-              UiTheme::FormatJsonParseError(errUtf8);
-          const std::wstring wHead = utf8_to_utf16(pev.headline);
-
-          TVINSERTSTRUCTW tvis{};
-          tvis.hParent = TVI_ROOT;
-          tvis.hInsertAfter = TVI_LAST;
-          tvis.item.mask = TVIF_TEXT;
-          tvis.item.pszText = const_cast<LPWSTR>(wHead.c_str());
-          HTREEITEM hRoot = TreeView_InsertItem(m_hTreeView, &tvis);
-
-          if (hRoot != nullptr) {
-            for (const std::string &line : pev.detailLines) {
-              std::wstring wLine = utf8_to_utf16(line);
-              TVINSERTSTRUCTW child{};
-              child.hParent = hRoot;
-              child.hInsertAfter = TVI_LAST;
-              child.item.mask = TVIF_TEXT;
-              child.item.pszText = const_cast<LPWSTR>(wLine.c_str());
-              TreeView_InsertItem(m_hTreeView, &child);
-            }
-            std::wstring wHint = utf8_to_utf16(pev.hint);
-            TVINSERTSTRUCTW hintItem{};
-            hintItem.hParent = hRoot;
-            hintItem.hInsertAfter = TVI_LAST;
-            hintItem.item.mask = TVIF_TEXT;
-            hintItem.item.pszText = const_cast<LPWSTR>(wHint.c_str());
-            TreeView_InsertItem(m_hTreeView, &hintItem);
-            TreeView_Expand(m_hTreeView, hRoot, TVE_EXPAND);
-          }
-
-          if (!isAutoSync) {
-            std::wstring statusErr = L"JSON Parse Error: " + wHead;
-            Editor_SetStatusW(hwndView, statusErr.c_str());
-          }
-        }
+        std::string errUtf8;
+        const bool ok = arena->Parse(utf8, m_options.allowJson5, errUtf8);
+        ApplyParseResult(false, ok, ok ? arena : nullptr,
+                         ok ? L"" : utf8_to_utf16(errUtf8), isAutoSync,
+                         closeIfNonJson, hasSearchQuery);
+        return;
       }
     }
   }
 
-  // Keep search bar text and match counter synchronized after Refresh.
-  if (hasSearchQuery) {
-    if (m_hasValidDoc) {
-      ExecuteSearch(true, false, false);
-    } else {
-      SetSearchStatusText(L"0 / 0");
-    }
+  // Fallback path: read document text from EmEditor (modified, untitled, or non-UTF-8).
+  if (filePath.empty()) {
+    filePath = TryGetDocumentFilePath(hwndView);
   }
+  const bool isLargeDoc = isAutoSync && hostIsLarge;
+  bool exceededAutoSyncLimit = false;
+  std::wstring wText =
+      isLargeDoc ? std::wstring{}
+                 : ReadDocumentTextW(hwndView,
+                                     isAutoSync ? kMaxAutoSyncDocChars : 0,
+                                     &exceededAutoSyncLimit);
+  if (UiTheme::ShouldDeferAutoSync(
+          isAutoSync, isLargeDoc,
+          exceededAutoSyncLimit ? (kMaxAutoSyncDocChars + 1) : wText.size(),
+          kMaxAutoSyncDocChars)) {
+    if (UiTheme::ShouldCloseTreeAfterDocClose(
+            closeIfNonJson, false, false, true,
+            UiTheme::IsJsonFileExtension(filePath))) {
+      CloseTreeView(hwndView);
+      return;
+    }
+    showPlaceholder(L"(Large document - click Refresh to parse JSON)");
+    m_docOutdated = true;
+    if (!hasSearchQuery) {
+      SetSearchStatusText(L"Outdated");
+    }
+    return;
+  }
+  if (IsWhitespaceOnlyW(wText)) {
+    ApplyParseResult(true, false, nullptr, L"", isAutoSync, closeIfNonJson,
+                     hasSearchQuery);
+    return;
+  }
+  if (wText.size() >= kAsyncParseCharThreshold && hContainer != nullptr &&
+      IsWindow(hContainer)) {
+    showPlaceholder(L"Loading JSON...");
+    SetSearchStatusText(L"Loading...");
+    EnsureBgWorkerStarted();
+    const uint64_t nextGen =
+        m_bgState->parseGen.fetch_add(1, std::memory_order_acq_rel) + 1;
+    {
+      std::lock_guard<std::mutex> lock(m_bgState->mtx);
+      m_bgState->notifyHwnd = hContainer;
+      m_bgState->pendingParseGen = nextGen;
+      m_bgState->pendingFilePath.clear();
+      m_bgState->pendingDocTextW = std::move(wText);
+      m_bgState->pendingStripBom = false;
+      m_bgState->pendingAllowJson5 = m_options.allowJson5;
+      m_bgState->pendingIsAutoSync = isAutoSync;
+      m_bgState->pendingCloseIfNonJson = closeIfNonJson;
+      m_bgState->pendingHasSearchQuery = hasSearchQuery;
+      m_bgState->hasPendingParse = true;
+      m_bgState->hasParseResult = false;
+    }
+    m_bgState->cv.notify_one();
+    return;
+  }
+
+  std::string utf8Text;
+  if (!TryUtf16ToUtf8(wText, utf8Text)) {
+    ApplyParseResult(false, false, nullptr,
+                     L"Document too large or encoding conversion failed.",
+                     isAutoSync, closeIfNonJson, hasSearchQuery);
+    return;
+  }
+  auto arena = std::make_shared<JsonTreeArena>();
+  std::string errUtf8;
+  const bool ok = arena->Parse(utf8Text, m_options.allowJson5, errUtf8);
+  ApplyParseResult(false, ok, ok ? arena : nullptr,
+                   ok ? L"" : utf8_to_utf16(errUtf8), isAutoSync,
+                   closeIfNonJson, hasSearchQuery);
 }
 
 void MyCFrame::ToggleTreeView(HWND hwndView) {
@@ -3653,6 +4138,7 @@ void MyCFrame::OnEvents(HWND hwndView, UINT nEvent, LPARAM lParam) {
     }
     const bool barOpen =
         (m_hCustomBar != nullptr && IsWindow(m_hCustomBar));
+    const bool docClosed = ((nEvent & EVENT_DOC_CLOSE) != 0);
     const bool docSwitchedOrOpened =
         ((nEvent & (EVENT_DOC_SEL_CHANGED | EVENT_FILE_OPENED)) != 0);
     const bool docModified = ((nEvent & (EVENT_CHANGE | EVENT_MODIFIED)) != 0);
@@ -3660,9 +4146,13 @@ void MyCFrame::OnEvents(HWND hwndView, UINT nEvent, LPARAM lParam) {
       m_hWndLastView = hwndView;
     }
     const UiTheme::TreeAutoSyncAction treeAction =
-        UiTheme::DecideTreeEventAction(barOpen, docSwitchedOrOpened,
+        UiTheme::DecideTreeEventAction(barOpen, docClosed, docSwitchedOrOpened,
                                        docModified, m_bUpdating, m_docOutdated);
-    if (treeAction == UiTheme::TreeAutoSyncAction::kScheduleSync) {
+    if (treeAction == UiTheme::TreeAutoSyncAction::kScheduleSyncAndMaybeClose) {
+      m_pendingCloseIfNonJson = true;
+      m_docOutdated = true;
+      ScheduleTreeViewSync();
+    } else if (treeAction == UiTheme::TreeAutoSyncAction::kScheduleSync) {
       m_docOutdated = true;
       ScheduleTreeViewSync();
     } else if (treeAction == UiTheme::TreeAutoSyncAction::kMarkOutdated) {
@@ -3700,11 +4190,12 @@ LRESULT CALLBACK MyCFrame::CustomBarProc(HWND hwnd, UINT uMsg, WPARAM wParam,
       KillTimer(hwnd, kSearchDebounceTimerId);
       KillTimer(hwnd, kDocSyncTimerId);
       if (pFrame != nullptr) {
+        pFrame->CancelAsyncParse();
         pFrame->CancelAsyncSearch();
-        if (pFrame->m_searchState) {
-          std::lock_guard<std::mutex> lock(pFrame->m_searchState->mtx);
-          if (pFrame->m_searchState->notifyHwnd == hwnd) {
-            pFrame->m_searchState->notifyHwnd = nullptr;
+        if (pFrame->m_bgState) {
+          std::lock_guard<std::mutex> lock(pFrame->m_bgState->mtx);
+          if (pFrame->m_bgState->notifyHwnd == hwnd) {
+            pFrame->m_bgState->notifyHwnd = nullptr;
           }
         }
       }
@@ -3715,24 +4206,58 @@ LRESULT CALLBACK MyCFrame::CustomBarProc(HWND hwnd, UINT uMsg, WPARAM wParam,
       KillTimer(hwnd, kDocSyncTimerId);
       SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
       return DefWindowProcW(hwnd, uMsg, wParam, lParam);
+    case WM_APP_PARSE_DONE: {
+      if (pFrame != nullptr && pFrame->m_bgState) {
+        bool isEmpty = false;
+        bool parseOk = false;
+        std::shared_ptr<const JsonTreeArena> arena;
+        std::wstring errW;
+        bool isAutoSync = false;
+        bool closeIfNonJson = false;
+        bool hasSearchQuery = false;
+        bool ready = false;
+        {
+          std::lock_guard<std::mutex> lock(pFrame->m_bgState->mtx);
+          if (pFrame->m_bgState->hasParseResult &&
+              pFrame->m_bgState->parseResultGen ==
+                  pFrame->m_bgState->parseGen.load(
+                      std::memory_order_acquire)) {
+            isEmpty = pFrame->m_bgState->parseIsEmpty;
+            parseOk = pFrame->m_bgState->parseOk;
+            arena = std::move(pFrame->m_bgState->parseArena);
+            errW = std::move(pFrame->m_bgState->parseError);
+            isAutoSync = pFrame->m_bgState->parseIsAutoSync;
+            closeIfNonJson = pFrame->m_bgState->parseCloseIfNonJson;
+            hasSearchQuery = pFrame->m_bgState->parseHasSearchQuery;
+            pFrame->m_bgState->hasParseResult = false;
+            ready = true;
+          }
+        }
+        if (ready) {
+          pFrame->ApplyParseResult(isEmpty, parseOk, std::move(arena), errW,
+                                   isAutoSync, closeIfNonJson, hasSearchQuery);
+        }
+      }
+      return 0;
+    }
     case WM_APP_SEARCH_DONE: {
-      if (pFrame != nullptr && pFrame->m_searchState) {
+      if (pFrame != nullptr && pFrame->m_bgState) {
         uint64_t gen = 0;
         std::wstring query;
         std::vector<uint32_t> hits;
         bool navigate = false;
         bool ready = false;
         {
-          std::lock_guard<std::mutex> lock(pFrame->m_searchState->mtx);
-          if (pFrame->m_searchState->hasResult &&
-              pFrame->m_searchState->resultGen ==
-                  pFrame->m_searchState->generation.load(
+          std::lock_guard<std::mutex> lock(pFrame->m_bgState->mtx);
+          if (pFrame->m_bgState->hasResult &&
+              pFrame->m_bgState->resultGen ==
+                  pFrame->m_bgState->searchGen.load(
                       std::memory_order_acquire)) {
-            gen = pFrame->m_searchState->resultGen;
-            query = std::move(pFrame->m_searchState->resultQueryW);
-            hits = std::move(pFrame->m_searchState->resultIndices);
-            navigate = pFrame->m_searchState->resultNavigate;
-            pFrame->m_searchState->hasResult = false;
+            gen = pFrame->m_bgState->resultGen;
+            query = std::move(pFrame->m_bgState->resultQueryW);
+            hits = std::move(pFrame->m_bgState->resultIndices);
+            navigate = pFrame->m_bgState->resultNavigate;
+            pFrame->m_bgState->hasResult = false;
             ready = true;
           }
         }
@@ -3791,9 +4316,15 @@ LRESULT CALLBACK MyCFrame::CustomBarProc(HWND hwnd, UINT uMsg, WPARAM wParam,
     case WM_TIMER: {
       if (wParam == kDocSyncTimerId) {
         KillTimer(hwnd, kDocSyncTimerId);
-        if (pFrame != nullptr && pFrame->m_hWndLastView != nullptr &&
-            IsWindow(pFrame->m_hWndLastView)) {
-          pFrame->UpdateTreeView(pFrame->m_hWndLastView, true);
+        if (pFrame != nullptr) {
+          HWND target =
+              (pFrame->m_hWndLastView != nullptr &&
+               IsWindow(pFrame->m_hWndLastView))
+                  ? pFrame->m_hWndLastView
+                  : pFrame->GetHostHwnd();
+          if (target != nullptr && IsWindow(target)) {
+            pFrame->UpdateTreeView(target, true);
+          }
         }
         return 0;
       }
@@ -4067,18 +4598,13 @@ LRESULT CALLBACK MyCFrame::CustomBarProc(HWND hwnd, UINT uMsg, WPARAM wParam,
               TVITEMW tvi{};
               tvi.hItem = hItem;
               tvi.mask = TVIF_PARAM;
-              if (TreeView_GetItem(hTree, &tvi) && tvi.lParam > 0) {
-                const uint32_t nodeIdx =
-                    static_cast<uint32_t>(tvi.lParam - 1);
-                if (nodeIdx < pFrame->m_treeArena->NodeCount()) {
-                  const JsonTreeNode &node = pFrame->m_treeArena->Node(nodeIdx);
-                  RedrawGuard guard(hTree, nullptr);
-                  uint32_t ch = node.firstChild;
-                  while (ch != kInvalidNodeIndex) {
-                    InsertJsonNode(hTree, hItem, *pFrame->m_treeArena, ch,
-                                   &pFrame->m_nodeToTreeItem);
-                    ch = pFrame->m_treeArena->Node(ch).nextSibling;
-                  }
+              if (TreeView_GetItem(hTree, &tvi)) {
+                if (tvi.lParam > 0) {
+                  pFrame->ExpandTreeNodeChildren(
+                      hTree, hItem, static_cast<uint32_t>(tvi.lParam - 1));
+                } else if (tvi.lParam < 0) {
+                  pFrame->ExpandTreeBucket(
+                      hTree, hItem, static_cast<uint32_t>((-tvi.lParam) - 1));
                 }
               }
             }

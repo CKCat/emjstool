@@ -441,7 +441,9 @@ struct Utf8PosScanner {
 };
 
 void ScanValuePositions(Utf8PosScanner &sc, std::vector<JsonTreeNode> &nodes,
-                        uint32_t rootNodeIdx) {
+                        uint32_t rootNodeIdx,
+                        const std::atomic<uint64_t> *cancelGen = nullptr,
+                        uint64_t expectedGen = 0) {
   if (rootNodeIdx >= nodes.size())
     return;
 
@@ -461,8 +463,13 @@ void ScanValuePositions(Utf8PosScanner &sc, std::vector<JsonTreeNode> &nodes,
   std::vector<ScanFrame> stack;
   uint32_t currentNode = rootNodeIdx;
   bool expectValue = true;
+  size_t visited = 0;
 
   for (;;) {
+    if (cancelGen != nullptr && ((++visited & 0xFFu) == 0) &&
+        cancelGen->load(std::memory_order_acquire) != expectedGen) {
+      return;
+    }
     if (expectValue) {
       sc.SkipTrivia();
       if (sc.p >= sc.end || currentNode >= nodes.size())
@@ -584,7 +591,9 @@ void ScanValuePositions(Utf8PosScanner &sc, std::vector<JsonTreeNode> &nodes,
 }
 
 void PopulateSingleDocPositions(std::string_view rawUtf8, size_t bomLen,
-                                std::vector<JsonTreeNode> &nodes) {
+                                std::vector<JsonTreeNode> &nodes,
+                                const std::atomic<uint64_t> *cancelGen,
+                                uint64_t expectedGen) {
   if (nodes.empty())
     return;
   Utf8PosScanner sc(rawUtf8);
@@ -592,12 +601,14 @@ void PopulateSingleDocPositions(std::string_view rawUtf8, size_t bomLen,
     sc.p += bomLen;
     sc.col = 1;
   }
-  ScanValuePositions(sc, nodes, 0);
+  ScanValuePositions(sc, nodes, 0, cancelGen, expectedGen);
 }
 
 void PopulateJsonLinesPositions(std::string_view rawUtf8, size_t bomLen,
                                 bool allowJson5,
-                                std::vector<JsonTreeNode> &nodes) {
+                                std::vector<JsonTreeNode> &nodes,
+                                const std::atomic<uint64_t> *cancelGen,
+                                uint64_t expectedGen) {
   if (nodes.empty())
     return;
   nodes[0].srcLine = 0;
@@ -610,6 +621,10 @@ void PopulateJsonLinesPositions(std::string_view rawUtf8, size_t bomLen,
   const size_t n = rawUtf8.size();
 
   while (pos < n && chIdx != kInvalidNodeIndex && chIdx < nodes.size()) {
+    if (cancelGen != nullptr &&
+        cancelGen->load(std::memory_order_acquire) != expectedGen) {
+      return;
+    }
     size_t lineEnd = pos;
     while (lineEnd < n && rawUtf8[lineEnd] != '\n' && rawUtf8[lineEnd] != '\r')
       ++lineEnd;
@@ -625,7 +640,7 @@ void PopulateJsonLinesPositions(std::string_view rawUtf8, size_t bomLen,
       Utf8PosScanner sc(line);
       sc.line = physLine;
       sc.col = (lineBom > 0) ? 1u : 0u;
-      ScanValuePositions(sc, nodes, chIdx);
+      ScanValuePositions(sc, nodes, chIdx, cancelGen, expectedGen);
       chIdx = nodes[chIdx].nextSibling;
     }
 
@@ -908,53 +923,51 @@ class ArenaSaxBuilder : public nlohmann::json::json_sax_t {
 public:
   ArenaSaxBuilder(std::vector<JsonTreeNode> &nodes, uint32_t attachParent,
                   bool rootIsArrayElement, uint32_t rootArrayIndex,
-                  size_t maxDepth)
+                  size_t maxDepth,
+                  const std::atomic<uint64_t> *cancelGen = nullptr,
+                  uint64_t expectedGen = 0)
       : nodes_(nodes), attach_parent_(attachParent),
         root_is_array_elem_(rootIsArrayElement),
-        root_array_index_(rootArrayIndex), max_depth_(maxDepth) {}
+        root_array_index_(rootArrayIndex), max_depth_(maxDepth),
+        cancel_gen_(cancelGen), expected_gen_(expectedGen) {}
 
+  bool WasCancelled() const noexcept { return cancelled_; }
   const std::string &Error() const noexcept { return error_; }
 
   bool null() override {
-    AddLeaf(JsonNodeKind::kNull, "null");
-    return true;
+    return AddLeaf(JsonNodeKind::kNull, "null");
   }
 
   bool boolean(bool val) override {
-    AddLeaf(JsonNodeKind::kBool, val ? "true" : "false");
-    return true;
+    return AddLeaf(JsonNodeKind::kBool, val ? "true" : "false");
   }
 
   bool number_integer(number_integer_t val) override {
     char buf[32];
     auto res = std::to_chars(buf, buf + sizeof(buf), val);
-    AddLeaf(JsonNodeKind::kInt, std::string(buf, static_cast<size_t>(res.ptr - buf)));
-    return true;
+    return AddLeaf(JsonNodeKind::kInt, std::string(buf, static_cast<size_t>(res.ptr - buf)));
   }
 
   bool number_unsigned(number_unsigned_t val) override {
     char buf[32];
     auto res = std::to_chars(buf, buf + sizeof(buf), val);
-    AddLeaf(JsonNodeKind::kUint, std::string(buf, static_cast<size_t>(res.ptr - buf)));
-    return true;
+    return AddLeaf(JsonNodeKind::kUint, std::string(buf, static_cast<size_t>(res.ptr - buf)));
   }
 
   bool number_float(number_float_t val, const string_t &s) override {
     if (!s.empty()) {
-      AddLeaf(JsonNodeKind::kFloat, s);
+      return AddLeaf(JsonNodeKind::kFloat, s);
     } else if (!std::isfinite(val)) {
-      AddLeaf(JsonNodeKind::kNull, "null");
+      return AddLeaf(JsonNodeKind::kNull, "null");
     } else {
       char buf[64];
       auto res = std::to_chars(buf, buf + sizeof(buf), val);
-      AddLeaf(JsonNodeKind::kFloat, std::string(buf, static_cast<size_t>(res.ptr - buf)));
+      return AddLeaf(JsonNodeKind::kFloat, std::string(buf, static_cast<size_t>(res.ptr - buf)));
     }
-    return true;
   }
 
   bool string(string_t &val) override {
-    AddLeaf(JsonNodeKind::kString, std::move(val));
-    return true;
+    return AddLeaf(JsonNodeKind::kString, std::move(val));
   }
 
   bool binary(binary_t &) override {
@@ -963,6 +976,8 @@ public:
   }
 
   bool start_object(std::size_t) override {
+    if (CheckCancelled())
+      return false;
     if (stack_.size() >= max_depth_) {
       error_ = "Maximum JSON nesting depth exceeded.";
       return false;
@@ -984,6 +999,8 @@ public:
   }
 
   bool start_array(std::size_t) override {
+    if (CheckCancelled())
+      return false;
     if (stack_.size() >= max_depth_) {
       error_ = "Maximum JSON nesting depth exceeded.";
       return false;
@@ -1056,8 +1073,21 @@ private:
     return newIdx;
   }
 
-  void AddLeaf(JsonNodeKind kind, std::string scalar) {
+  bool CheckCancelled() noexcept {
+    if (cancel_gen_ != nullptr && ((++pushed_ & 0xFFu) == 0) &&
+        cancel_gen_->load(std::memory_order_acquire) != expected_gen_) {
+      cancelled_ = true;
+      error_ = "Parse cancelled.";
+      return true;
+    }
+    return false;
+  }
+
+  bool AddLeaf(JsonNodeKind kind, std::string scalar) {
+    if (CheckCancelled())
+      return false;
     (void)PushNode(kind, std::move(scalar));
+    return true;
   }
 
   std::vector<JsonTreeNode> &nodes_;
@@ -1065,6 +1095,10 @@ private:
   bool root_is_array_elem_ = false;
   uint32_t root_array_index_ = 0;
   size_t max_depth_ = kMaxSaxDepth;
+  const std::atomic<uint64_t> *cancel_gen_ = nullptr;
+  uint64_t expected_gen_ = 0;
+  size_t pushed_ = 0;
+  bool cancelled_ = false;
   std::vector<Frame> stack_;
   std::string pending_key_;
   bool has_pending_key_ = false;
@@ -1217,11 +1251,19 @@ void JsonTreeArena::Clear() noexcept {
 }
 
 bool JsonTreeArena::Parse(std::string_view rawUtf8, bool allowJson5,
-                          std::string &outError) {
+                          std::string &outError,
+                          const std::atomic<uint64_t> *cancelGen,
+                          uint64_t expectedGen) {
   nodes_.clear();
   valid_ = false;
   is_json_lines_ = false;
   outError.clear();
+
+  if (cancelGen != nullptr &&
+      cancelGen->load(std::memory_order_acquire) != expectedGen) {
+    outError = "Parse cancelled.";
+    return false;
+  }
 
   const size_t bom = SkipUtf8Bom(rawUtf8);
   const std::string_view body = rawUtf8.substr(bom);
@@ -1230,14 +1272,17 @@ bool JsonTreeArena::Parse(std::string_view rawUtf8, bool allowJson5,
     return false;
   }
 
+  bool cancelled = false;
   auto trySingleDoc = [&](std::string_view src, bool ignoreComments,
                           std::string &err) -> bool {
     nodes_.clear();
-    ArenaSaxBuilder builder(nodes_, kInvalidNodeIndex, false, 0, kMaxSaxDepth);
+    ArenaSaxBuilder builder(nodes_, kInvalidNodeIndex, false, 0, kMaxSaxDepth,
+                            cancelGen, expectedGen);
     const bool ok = nlohmann::json::sax_parse(
         src.data(), src.data() + src.size(), &builder,
         nlohmann::json::input_format_t::json, /*strict=*/true, ignoreComments);
     if (!ok || nodes_.empty()) {
+      cancelled = builder.WasCancelled();
       err = builder.Error();
       nodes_.clear();
       return false;
@@ -1248,17 +1293,30 @@ bool JsonTreeArena::Parse(std::string_view rawUtf8, bool allowJson5,
   // Fast path: strict JSON
   std::string firstErr;
   if (trySingleDoc(body, /*ignoreComments=*/false, firstErr)) {
-    PopulateSingleDocPositions(rawUtf8, bom, nodes_);
+    PopulateSingleDocPositions(rawUtf8, bom, nodes_, cancelGen, expectedGen);
+    if (cancelGen != nullptr &&
+        cancelGen->load(std::memory_order_acquire) != expectedGen) {
+      nodes_.clear();
+      outError = "Parse cancelled.";
+      return false;
+    }
     valid_ = true;
     return true;
   }
 
   // Fallback 1: JSON5 preprocessing
-  if (allowJson5 && firstErr.find("nesting depth") == std::string::npos) {
+  if (!cancelled && allowJson5 &&
+      firstErr.find("nesting depth") == std::string::npos) {
     std::string converted = ConvertJson5ToJson(body);
     std::string j5Err;
     if (trySingleDoc(converted, /*ignoreComments=*/true, j5Err)) {
-      PopulateSingleDocPositions(rawUtf8, bom, nodes_);
+      PopulateSingleDocPositions(rawUtf8, bom, nodes_, cancelGen, expectedGen);
+      if (cancelGen != nullptr &&
+          cancelGen->load(std::memory_order_acquire) != expectedGen) {
+        nodes_.clear();
+        outError = "Parse cancelled.";
+        return false;
+      }
       valid_ = true;
       return true;
     }
@@ -1266,7 +1324,7 @@ bool JsonTreeArena::Parse(std::string_view rawUtf8, bool allowJson5,
   }
 
   // Fallback 2: JSON Lines (each non-blank/non-comment line parsed as an element of root array)
-  if (firstErr.find("nesting depth") == std::string::npos) {
+  if (!cancelled && firstErr.find("nesting depth") == std::string::npos) {
     nodes_.clear();
     JsonTreeNode root;
     root.kind = JsonNodeKind::kArray;
@@ -1277,6 +1335,12 @@ bool JsonTreeArena::Parse(std::string_view rawUtf8, bool allowJson5,
     size_t start = 0;
     bool jsonlOk = true;
     while (start < body.size()) {
+      if (cancelGen != nullptr &&
+          cancelGen->load(std::memory_order_acquire) != expectedGen) {
+        cancelled = true;
+        jsonlOk = false;
+        break;
+      }
       const size_t end = body.find('\n', start);
       const size_t len = (end == std::string_view::npos) ? (body.size() - start)
                                                          : (end - start);
@@ -1290,11 +1354,12 @@ bool JsonTreeArena::Parse(std::string_view rawUtf8, bool allowJson5,
         const uint32_t rollbackFirst = nodes_[0].firstChild;
         const uint32_t rollbackCount = nodes_[0].childCount;
 
-        ArenaSaxBuilder lineBuilder(nodes_, 0, true, validLines, kMaxSaxDepth);
+        ArenaSaxBuilder lineBuilder(nodes_, 0, true, validLines, kMaxSaxDepth,
+                                    cancelGen, expectedGen);
         bool lineOk = nlohmann::json::sax_parse(
             line.data(), line.data() + line.size(), &lineBuilder,
             nlohmann::json::input_format_t::json, /*strict=*/true, allowJson5);
-        if (!lineOk && allowJson5) {
+        if (!lineOk && !lineBuilder.WasCancelled() && allowJson5) {
           nodes_.resize(rollbackSize);
           nodes_[0].firstChild = rollbackFirst;
           nodes_[0].lastChild = rollbackLast;
@@ -1302,10 +1367,14 @@ bool JsonTreeArena::Parse(std::string_view rawUtf8, bool allowJson5,
 
           std::string fixed = ConvertJson5ToJson(line);
           ArenaSaxBuilder retryBuilder(nodes_, 0, true, validLines,
-                                       kMaxSaxDepth);
+                                       kMaxSaxDepth, cancelGen, expectedGen);
           lineOk = nlohmann::json::sax_parse(
               fixed.data(), fixed.data() + fixed.size(), &retryBuilder,
               nlohmann::json::input_format_t::json, /*strict=*/true, true);
+          if (retryBuilder.WasCancelled())
+            cancelled = true;
+        } else if (lineBuilder.WasCancelled()) {
+          cancelled = true;
         }
         if (!lineOk) {
           jsonlOk = false;
@@ -1319,8 +1388,15 @@ bool JsonTreeArena::Parse(std::string_view rawUtf8, bool allowJson5,
       start = end + 1;
     }
 
-    if (jsonlOk && validLines > 1) {
-      PopulateJsonLinesPositions(rawUtf8, bom, allowJson5, nodes_);
+    if (!cancelled && jsonlOk && validLines > 1) {
+      PopulateJsonLinesPositions(rawUtf8, bom, allowJson5, nodes_, cancelGen,
+                                 expectedGen);
+      if (cancelGen != nullptr &&
+          cancelGen->load(std::memory_order_acquire) != expectedGen) {
+        nodes_.clear();
+        outError = "Parse cancelled.";
+        return false;
+      }
       valid_ = true;
       is_json_lines_ = true;
       return true;
@@ -1328,7 +1404,9 @@ bool JsonTreeArena::Parse(std::string_view rawUtf8, bool allowJson5,
     nodes_.clear();
   }
 
-  outError = firstErr.empty() ? "JSON Parse Error" : std::move(firstErr);
+  outError = cancelled
+                 ? "Parse cancelled."
+                 : (firstErr.empty() ? "JSON Parse Error" : std::move(firstErr));
   return false;
 }
 

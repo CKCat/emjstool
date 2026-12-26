@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace UiTheme {
@@ -556,16 +557,21 @@ inline TreeToolbarLayout ComputeTreeToolbarLayout(
 enum class TreeAutoSyncAction {
   kIgnore,
   kScheduleSync,
+  kScheduleSyncAndMaybeClose,
   kMarkOutdated,
 };
 
 constexpr TreeAutoSyncAction DecideTreeEventAction(bool barOpen,
+                                                   bool docClosed,
                                                    bool docSwitchedOrOpened,
                                                    bool docModified,
                                                    bool isUpdating,
                                                    bool alreadyOutdated) noexcept {
   if (!barOpen) {
     return TreeAutoSyncAction::kIgnore;
+  }
+  if (docClosed) {
+    return TreeAutoSyncAction::kScheduleSyncAndMaybeClose;
   }
   if (docSwitchedOrOpened) {
     return TreeAutoSyncAction::kScheduleSync;
@@ -574,6 +580,79 @@ constexpr TreeAutoSyncAction DecideTreeEventAction(bool barOpen,
     return TreeAutoSyncAction::kMarkOutdated;
   }
   return TreeAutoSyncAction::kIgnore;
+}
+
+constexpr TreeAutoSyncAction DecideTreeEventAction(bool barOpen,
+                                                   bool docSwitchedOrOpened,
+                                                   bool docModified,
+                                                   bool isUpdating,
+                                                   bool alreadyOutdated) noexcept {
+  return DecideTreeEventAction(barOpen, false, docSwitchedOrOpened, docModified,
+                               isUpdating, alreadyOutdated);
+}
+
+constexpr bool AsciiEqualsIgnoreCaseW(std::wstring_view a,
+                                      std::wstring_view b) noexcept {
+  if (a.size() != b.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < a.size(); ++i) {
+    wchar_t ca = a[i];
+    wchar_t cb = b[i];
+    if (ca >= L'A' && ca <= L'Z') ca = static_cast<wchar_t>(ca + (L'a' - L'A'));
+    if (cb >= L'A' && cb <= L'Z') cb = static_cast<wchar_t>(cb + (L'a' - L'A'));
+    if (ca != cb) {
+      return false;
+    }
+  }
+  return true;
+}
+
+constexpr bool IsJsonFileExtension(std::wstring_view path) noexcept {
+  if (path.empty()) {
+    return false;
+  }
+  const size_t dot = path.find_last_of(L'.');
+  if (dot == std::wstring_view::npos) {
+    return false;
+  }
+  const size_t sep = path.find_last_of(L"\\/");
+  if (sep != std::wstring_view::npos && sep > dot) {
+    return false;
+  }
+  const std::wstring_view ext = path.substr(dot);
+  return AsciiEqualsIgnoreCaseW(ext, L".json") ||
+         AsciiEqualsIgnoreCaseW(ext, L".json5") ||
+         AsciiEqualsIgnoreCaseW(ext, L".jsonl") ||
+         AsciiEqualsIgnoreCaseW(ext, L".ndjson") ||
+         AsciiEqualsIgnoreCaseW(ext, L".geojson") ||
+         AsciiEqualsIgnoreCaseW(ext, L".jsonc");
+}
+
+constexpr bool ShouldCloseTreeAfterDocClose(bool closeIfNonJson,
+                                            bool isEmptyDoc,
+                                            bool parseSucceeded,
+                                            bool deferredLargeDoc,
+                                            bool hasJsonExt) noexcept {
+  if (!closeIfNonJson) {
+    return false;
+  }
+  if (isEmptyDoc) {
+    return true;
+  }
+  if (deferredLargeDoc) {
+    return !hasJsonExt;
+  }
+  return !parseSucceeded;
+}
+
+constexpr uint32_t ComputeTreeChunkCount(uint32_t childCount,
+                                         uint32_t chunkThreshold,
+                                         uint32_t chunkSize) noexcept {
+  if (chunkSize == 0 || childCount <= chunkThreshold) {
+    return 0;
+  }
+  return (childCount + chunkSize - 1) / chunkSize;
 }
 
 constexpr bool ShouldDeferAutoSync(bool isAutoSync, bool isLargeDoc,

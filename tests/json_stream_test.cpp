@@ -369,3 +369,12 @@ TEST(JsonStreamTest, LargeArrayChineseSearchAndPositionsAreFast) {
   EXPECT_EQ(arena.Node(hits.front()).srcLine, 1u);
   EXPECT_EQ(arena.Node(hits.back()).srcLine, 10000u);
 }
+
+TEST(JsonStreamTest, ParseAbortsEarlyWhenCancelled) {
+  std::atomic<uint64_t> gen{5};
+  JsonTreeArena arena;
+  std::string err;
+  EXPECT_FALSE(arena.Parse("{\"a\":1,\"b\":2}", false, err, &gen, 4));
+  EXPECT_FALSE(arena.IsValid());
+  EXPECT_EQ(arena.NodeCount(), 0u);
+}
