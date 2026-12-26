@@ -121,6 +121,7 @@ private:
   bool m_bProgrammaticSelect = false;
   bool m_hasValidDoc = false;
   bool m_docOutdated = false;
+  bool m_pendingDocSync = false;
   bool m_bOptionsLoaded = false;
   bool m_frameCounted = false;
 
@@ -170,7 +171,8 @@ private:
   HBITMAP GetMenuIcon(UINT lightIconId, UINT darkIconId);
 
   void ToggleTreeView(HWND hwndView);
-  void UpdateTreeView(HWND hwndView);
+  void ScheduleTreeViewSync();
+  void UpdateTreeView(HWND hwndView, bool isAutoSync = false);
   void ProcessJson(HWND hwndView, int commandId);
   void JumpToPath(HWND hwndView, const std::string &path);
   void ExecuteSearch(bool forceRefresh, bool backwards, bool navigate);

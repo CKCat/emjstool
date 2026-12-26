@@ -26,7 +26,10 @@ namespace {
 
 constexpr UINT_PTR kSearchDebounceTimerId = 1;
 constexpr UINT kSearchDebounceMs = 150;
+constexpr UINT_PTR kDocSyncTimerId = 2;
+constexpr UINT kDocSyncDebounceMs = 80;
 constexpr size_t kMaxExpandAllBudget = 5000;
+constexpr size_t kMaxAutoSyncDocChars = 4u * 1024u * 1024u; // 8 MB UTF-16
 constexpr size_t kMaxCachedDocChars = 8u * 1024u * 1024u; // 16 MB UTF-16
 constexpr wchar_t kTreeViewClassName[] = L"EmJSONTreeViewContainer";
 
@@ -151,7 +154,10 @@ bool IsWhitespaceOnlyW(const std::wstring &s) noexcept {
   return true;
 }
 
-std::wstring ReadDocumentTextW(HWND hwndView) {
+std::wstring ReadDocumentTextW(HWND hwndView, size_t maxChars = 0,
+                               bool *exceededLimit = nullptr) {
+  if (exceededLimit != nullptr)
+    *exceededLimit = false;
   if (hwndView == nullptr || !IsWindow(hwndView))
     return {};
 
@@ -172,6 +178,12 @@ std::wstring ReadDocumentTextW(HWND hwndView) {
     const UINT_PTR req = Editor_GetLineW(hwndView, &gli, nullptr);
     if (req <= 1)
       continue;
+    if (maxChars > 0 &&
+        (req - 1 > maxChars || out.size() > maxChars - (req - 1))) {
+      if (exceededLimit != nullptr)
+        *exceededLimit = true;
+      return {};
+    }
     if (lineBuf.size() < req)
       lineBuf.resize(req);
     gli.cch = req;
@@ -354,6 +366,7 @@ void MyCFrame::ResetCustomBarState() noexcept {
   m_hSearchStatus = nullptr;
   m_nBarID = 0;
   m_docOutdated = false;
+  m_pendingDocSync = false;
   m_lastParseError.clear();
   ClearDocCache();
 }
@@ -1280,13 +1293,31 @@ void MyCFrame::ShowTreeContextMenu(HWND hTree, POINT screenPt) {
   }
 }
 
-void MyCFrame::UpdateTreeView(HWND hwndView) {
+void MyCFrame::ScheduleTreeViewSync() {
+  m_pendingDocSync = true;
+  if (m_hTreeView != nullptr && IsWindow(m_hTreeView)) {
+    HWND hContainer = GetParent(m_hTreeView);
+    if (hContainer != nullptr && IsWindow(hContainer)) {
+      KillTimer(hContainer, kSearchDebounceTimerId);
+      SetTimer(hContainer, kDocSyncTimerId, kDocSyncDebounceMs, nullptr);
+    }
+  }
+}
+
+void MyCFrame::UpdateTreeView(HWND hwndView, bool isAutoSync) {
   if (m_hTreeView == nullptr || !IsWindow(m_hTreeView))
     return;
   if (hwndView == nullptr || !IsWindow(hwndView))
     return;
   if (m_bUpdating)
     return;
+
+  m_pendingDocSync = false;
+  if (HWND hContainer = GetParent(m_hTreeView);
+      hContainer != nullptr && IsWindow(hContainer)) {
+    KillTimer(hContainer, kDocSyncTimerId);
+    KillTimer(hContainer, kSearchDebounceTimerId);
+  }
 
   m_hWndLastView = hwndView;
   m_hasValidDoc = false;
@@ -1309,9 +1340,31 @@ void MyCFrame::UpdateTreeView(HWND hwndView) {
     RedrawGuard guard(m_hTreeView, &m_bUpdating);
     TreeView_DeleteAllItems(m_hTreeView);
 
-    std::wstring wText = ReadDocumentTextW(hwndView);
+    const bool isLargeDoc =
+        isAutoSync && (Editor_Info(hwndView, EI_IS_LARGE_DOC, 0) != 0);
+    bool exceededAutoSyncLimit = false;
+    std::wstring wText =
+        isLargeDoc ? std::wstring{}
+                   : ReadDocumentTextW(hwndView,
+                                       isAutoSync ? kMaxAutoSyncDocChars : 0,
+                                       &exceededAutoSyncLimit);
 
-    if (IsWhitespaceOnlyW(wText)) {
+    if (UiTheme::ShouldDeferAutoSync(
+            isAutoSync, isLargeDoc,
+            exceededAutoSyncLimit ? (kMaxAutoSyncDocChars + 1) : wText.size(),
+            kMaxAutoSyncDocChars)) {
+      TVINSERTSTRUCTW tvis{};
+      tvis.hParent = TVI_ROOT;
+      tvis.hInsertAfter = TVI_LAST;
+      tvis.item.mask = TVIF_TEXT;
+      tvis.item.pszText = const_cast<LPWSTR>(
+          L"(Large document - click Refresh to parse JSON)");
+      TreeView_InsertItem(m_hTreeView, &tvis);
+      m_docOutdated = true;
+      if (!hasSearchQuery) {
+        SetSearchStatusText(L"Outdated");
+      }
+    } else if (IsWhitespaceOnlyW(wText)) {
       TVINSERTSTRUCTW tvis{};
       tvis.hParent = TVI_ROOT;
       tvis.hInsertAfter = TVI_LAST;
@@ -1329,7 +1382,9 @@ void MyCFrame::UpdateTreeView(HWND hwndView) {
         tvis.item.mask = TVIF_TEXT;
         tvis.item.pszText = const_cast<LPWSTR>(m_lastParseError.c_str());
         TreeView_InsertItem(m_hTreeView, &tvis);
-        Editor_SetStatusW(hwndView, m_lastParseError.c_str());
+        if (!isAutoSync) {
+          Editor_SetStatusW(hwndView, m_lastParseError.c_str());
+        }
       } else {
         std::string errUtf8;
         if (m_treeArena.Parse(utf8Text, m_options.allowJson5, errUtf8)) {
@@ -1375,8 +1430,10 @@ void MyCFrame::UpdateTreeView(HWND hwndView) {
             TreeView_Expand(m_hTreeView, hRoot, TVE_EXPAND);
           }
 
-          std::wstring statusErr = L"JSON Parse Error: " + wHead;
-          Editor_SetStatusW(hwndView, statusErr.c_str());
+          if (!isAutoSync) {
+            std::wstring statusErr = L"JSON Parse Error: " + wHead;
+            Editor_SetStatusW(hwndView, statusErr.c_str());
+          }
         }
       }
     }
@@ -3402,16 +3459,22 @@ void MyCFrame::OnEvents(HWND hwndView, UINT nEvent, LPARAM lParam) {
         ResetCustomBarState();
       }
     }
-    if (nEvent & EVENT_DOC_SEL_CHANGED) {
+    const bool barOpen =
+        (m_hCustomBar != nullptr && IsWindow(m_hCustomBar));
+    const bool docSwitchedOrOpened =
+        ((nEvent & (EVENT_DOC_SEL_CHANGED | EVENT_FILE_OPENED)) != 0);
+    const bool docModified = ((nEvent & (EVENT_CHANGE | EVENT_MODIFIED)) != 0);
+    if (docSwitchedOrOpened) {
       m_hWndLastView = hwndView;
       ClearDocCache();
-      m_docOutdated = true;
-      if (m_hCustomBar != nullptr && IsWindow(m_hCustomBar)) {
-        SetSearchStatusText(L"Outdated");
-      }
     }
-    if ((nEvent & (EVENT_CHANGE | EVENT_MODIFIED)) != 0 && !m_bUpdating &&
-        !m_docOutdated && m_hCustomBar != nullptr && IsWindow(m_hCustomBar)) {
+    const UiTheme::TreeAutoSyncAction treeAction =
+        UiTheme::DecideTreeEventAction(barOpen, docSwitchedOrOpened,
+                                       docModified, m_bUpdating, m_docOutdated);
+    if (treeAction == UiTheme::TreeAutoSyncAction::kScheduleSync) {
+      m_docOutdated = true;
+      ScheduleTreeViewSync();
+    } else if (treeAction == UiTheme::TreeAutoSyncAction::kMarkOutdated) {
       ClearDocCache();
       m_docOutdated = true;
       SetSearchStatusText(L"Outdated");
@@ -3445,10 +3508,12 @@ LRESULT CALLBACK MyCFrame::CustomBarProc(HWND hwnd, UINT uMsg, WPARAM wParam,
     switch (uMsg) {
     case WM_DESTROY:
       KillTimer(hwnd, kSearchDebounceTimerId);
+      KillTimer(hwnd, kDocSyncTimerId);
       SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
       return 0;
     case WM_NCDESTROY:
       KillTimer(hwnd, kSearchDebounceTimerId);
+      KillTimer(hwnd, kDocSyncTimerId);
       SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
       return DefWindowProcW(hwnd, uMsg, wParam, lParam);
     case WM_COMMAND: {
@@ -3488,6 +3553,14 @@ LRESULT CALLBACK MyCFrame::CustomBarProc(HWND hwnd, UINT uMsg, WPARAM wParam,
       break;
     }
     case WM_TIMER: {
+      if (wParam == kDocSyncTimerId) {
+        KillTimer(hwnd, kDocSyncTimerId);
+        if (pFrame != nullptr && pFrame->m_hWndLastView != nullptr &&
+            IsWindow(pFrame->m_hWndLastView)) {
+          pFrame->UpdateTreeView(pFrame->m_hWndLastView, true);
+        }
+        return 0;
+      }
       if (wParam == kSearchDebounceTimerId) {
         KillTimer(hwnd, kSearchDebounceTimerId);
         if (pFrame != nullptr) {
@@ -3783,6 +3856,7 @@ LRESULT CALLBACK MyCFrame::CustomBarProc(HWND hwnd, UINT uMsg, WPARAM wParam,
           return 0;
         } else if (lpnmhdr->code == TVN_SELCHANGEDW && pFrame != nullptr &&
                    !pFrame->m_bProgrammaticSelect &&
+                   !pFrame->m_pendingDocSync &&
                    pFrame->m_treeArena.IsValid()) {
           LPNMTREEVIEWW pnmtv = reinterpret_cast<LPNMTREEVIEWW>(lParam);
           if (pnmtv->itemNew.lParam > 0) {

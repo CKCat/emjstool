@@ -382,4 +382,45 @@ TEST(UiThemeUtilsTest, OptionsMinSizeAllowsControlledShrink) {
   EXPECT_EQ(rb.bottom, 752);
 }
 
+TEST(TreeAutoSyncPolicyTest, IgnoresAllEventsWhenBarClosed) {
+  EXPECT_EQ(UiTheme::DecideTreeEventAction(false, true, true, false, false),
+            UiTheme::TreeAutoSyncAction::kIgnore);
+  EXPECT_EQ(UiTheme::DecideTreeEventAction(false, true, false, false, true),
+            UiTheme::TreeAutoSyncAction::kIgnore);
+  EXPECT_EQ(UiTheme::DecideTreeEventAction(false, false, true, false, false),
+            UiTheme::TreeAutoSyncAction::kIgnore);
+}
+
+TEST(TreeAutoSyncPolicyTest, SchedulesSyncOnDocSwitchOrOpen) {
+  EXPECT_EQ(UiTheme::DecideTreeEventAction(true, true, false, false, false),
+            UiTheme::TreeAutoSyncAction::kScheduleSync);
+  EXPECT_EQ(UiTheme::DecideTreeEventAction(true, true, false, false, true),
+            UiTheme::TreeAutoSyncAction::kScheduleSync);
+  EXPECT_EQ(UiTheme::DecideTreeEventAction(true, true, true, false, false),
+            UiTheme::TreeAutoSyncAction::kScheduleSync);
+  EXPECT_EQ(UiTheme::DecideTreeEventAction(true, true, true, true, true),
+            UiTheme::TreeAutoSyncAction::kScheduleSync);
+}
+
+TEST(TreeAutoSyncPolicyTest, MarksOutdatedOnlyOnActiveDocModify) {
+  EXPECT_EQ(UiTheme::DecideTreeEventAction(true, false, true, false, false),
+            UiTheme::TreeAutoSyncAction::kMarkOutdated);
+  EXPECT_EQ(UiTheme::DecideTreeEventAction(true, false, true, true, false),
+            UiTheme::TreeAutoSyncAction::kIgnore);
+  EXPECT_EQ(UiTheme::DecideTreeEventAction(true, false, true, false, true),
+            UiTheme::TreeAutoSyncAction::kIgnore);
+  EXPECT_EQ(UiTheme::DecideTreeEventAction(true, false, false, false, false),
+            UiTheme::TreeAutoSyncAction::kIgnore);
+}
+
+TEST(TreeAutoSyncPolicyTest, DefersAutoSyncOnlyForLargeOrOversizedDocs) {
+  constexpr size_t kMax = 4u * 1024u * 1024u;
+  EXPECT_FALSE(UiTheme::ShouldDeferAutoSync(false, true, kMax + 100, kMax));
+  EXPECT_FALSE(UiTheme::ShouldDeferAutoSync(false, false, kMax + 1, kMax));
+  EXPECT_TRUE(UiTheme::ShouldDeferAutoSync(true, true, 0, kMax));
+  EXPECT_TRUE(UiTheme::ShouldDeferAutoSync(true, false, kMax + 1, kMax));
+  EXPECT_FALSE(UiTheme::ShouldDeferAutoSync(true, false, kMax, kMax));
+  EXPECT_FALSE(UiTheme::ShouldDeferAutoSync(true, false, 1024, kMax));
+}
+
 }  // namespace

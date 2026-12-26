@@ -553,4 +553,36 @@ inline TreeToolbarLayout ComputeTreeToolbarLayout(
   return out;
 }
 
+enum class TreeAutoSyncAction {
+  kIgnore,
+  kScheduleSync,
+  kMarkOutdated,
+};
+
+constexpr TreeAutoSyncAction DecideTreeEventAction(bool barOpen,
+                                                   bool docSwitchedOrOpened,
+                                                   bool docModified,
+                                                   bool isUpdating,
+                                                   bool alreadyOutdated) noexcept {
+  if (!barOpen) {
+    return TreeAutoSyncAction::kIgnore;
+  }
+  if (docSwitchedOrOpened) {
+    return TreeAutoSyncAction::kScheduleSync;
+  }
+  if (docModified && !isUpdating && !alreadyOutdated) {
+    return TreeAutoSyncAction::kMarkOutdated;
+  }
+  return TreeAutoSyncAction::kIgnore;
+}
+
+constexpr bool ShouldDeferAutoSync(bool isAutoSync, bool isLargeDoc,
+                                   size_t docChars,
+                                   size_t maxAutoSyncChars) noexcept {
+  if (!isAutoSync) {
+    return false;
+  }
+  return isLargeDoc || docChars > maxAutoSyncChars;
+}
+
 }  // namespace UiTheme
