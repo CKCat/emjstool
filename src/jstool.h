@@ -1,5 +1,6 @@
 #pragma once
 
+#include "json_stream.h"
 #include "plugin_options.h"
 #include "resource.h"
 #include "ui_theme_utils.h"
@@ -13,7 +14,7 @@
 #include <windowsx.h>
 #include <commctrl.h>
 #include <imm.h>
-#include <nlohmann/json.hpp>
+#include <cstdint>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -21,7 +22,11 @@
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "imm32.lib")
 
+#ifdef _DEBUG
 #define VERIFY(f) _ASSERTE(f)
+#else
+#define VERIFY(f) ((void)(f))
+#endif
 #define ETL_FRAME_CLASS_NAME MyCFrame
 #include "etlframe.h"
 
@@ -50,7 +55,7 @@ public:
     _SUPPORT_EE_STD = 0
   };
 
-  MyCFrame() = default;
+  MyCFrame();
   ~MyCFrame();
 
   void OnCommand(HWND hwnd);
@@ -61,7 +66,7 @@ public:
   static INT_PTR CALLBACK OptionsDlgProc(HWND hwndDlg, UINT uMsg, WPARAM wParam,
                                          LPARAM lParam);
 
-  BOOL QueryStatus(HWND hwnd, LPBOOL pbChecked) {
+  BOOL QueryStatus(HWND hwnd, LPBOOL pbChecked) noexcept {
     (void)hwnd;
     if (pbChecked != nullptr) {
       *pbChecked =
@@ -70,31 +75,31 @@ public:
     return TRUE;
   }
 
-  BOOL DisableAutoComplete(HWND hwnd) {
+  BOOL DisableAutoComplete(HWND hwnd) noexcept {
     (void)hwnd;
     return FALSE;
   }
-  BOOL UseDroppedFiles(HWND hwnd) {
+  BOOL UseDroppedFiles(HWND hwnd) noexcept {
     (void)hwnd;
     return FALSE;
   }
-  BOOL QueryUninstall(HWND hwnd) {
+  BOOL QueryUninstall(HWND hwnd) noexcept {
     (void)hwnd;
     return FALSE;
   }
-  BOOL SetUninstall(HWND hwnd, LPTSTR command, LPTSTR param) {
+  BOOL SetUninstall(HWND hwnd, LPTSTR command, LPTSTR param) noexcept {
     (void)hwnd;
     (void)command;
     (void)param;
     return UNINSTALL_SIMPLE_DELETE;
   }
-  BOOL QueryProperties(HWND hwnd) {
+  BOOL QueryProperties(HWND hwnd) noexcept {
     (void)hwnd;
     return TRUE;
   }
   BOOL SetProperties(HWND hwnd);
   BOOL PreTranslateMessage(HWND hwnd, MSG *pMsg);
-  LRESULT UserMessage(HWND hwnd, WPARAM wParam, LPARAM lParam) {
+  LRESULT UserMessage(HWND hwnd, WPARAM wParam, LPARAM lParam) noexcept {
     (void)hwnd;
     (void)wParam;
     (void)lParam;
@@ -114,16 +119,19 @@ private:
   UINT m_nBarID = 0;
   bool m_bUpdating = false;
   bool m_bProgrammaticSelect = false;
-  bool m_isJsonLines = false;
   bool m_hasValidDoc = false;
+  bool m_docOutdated = false;
   bool m_bOptionsLoaded = false;
+  bool m_frameCounted = false;
 
   PluginOptions m_options;
-  nlohmann::ordered_json m_jsonDoc;
+  JsonTreeArena m_treeArena;
+  std::wstring m_cachedDocW;
+  std::vector<size_t> m_cachedLineStarts;
 
-  // Search state
+  // Search state (node indices into m_treeArena)
   std::wstring m_lastSearchQuery;
-  std::vector<std::string> m_searchResults;
+  std::vector<uint32_t> m_searchResults;
   size_t m_searchIndex = 0;
 
   // DPI, Theme & cached GDI resources
@@ -142,7 +150,9 @@ private:
 
   int ScaleDpi(int px) const noexcept { return MulDiv(px, (int)m_nDpi, 96); }
   HWND GetHostHwnd() const noexcept;
+  void ClearDocCache() noexcept;
   void ResetCustomBarState() noexcept;
+  void ReleaseFrameResources() noexcept;
   bool IsImeComposing(HWND hwnd) const;
   bool QueryHighContrast() const noexcept;
   static LRESULT CALLBACK SearchBoxSubclassProc(HWND hWnd, UINT uMsg,
@@ -152,11 +162,11 @@ private:
   void LoadOptions();
   void SaveOptions();
   void SyncHostThemeAndDpi(HWND hwndView);
-  void ClearMenuIconCache();
+  void ClearMenuIconCache() noexcept;
   void RefreshThemeAndDpi(HWND hwndView);
   void RecreateUiFont();
   void LayoutCustomBar(HWND hContainer);
-  void CleanupResources();
+  void CleanupResources() noexcept;
   HBITMAP GetMenuIcon(UINT lightIconId, UINT darkIconId);
 
   void ToggleTreeView(HWND hwndView);
@@ -164,7 +174,7 @@ private:
   void ProcessJson(HWND hwndView, int commandId);
   void JumpToPath(HWND hwndView, const std::string &path);
   void ExecuteSearch(bool forceRefresh, bool backwards, bool navigate);
-  void SelectPathInTree(const std::string &pointerPath, bool keepSearchFocus);
+  void SelectNodeInTree(uint32_t targetNodeIdx, bool keepSearchFocus);
   void ShowTreeContextMenu(HWND hTree, POINT screenPt);
   void SetSearchStatusText(const wchar_t *text);
   bool ShowOptionsDialog(HWND hwndParent);
